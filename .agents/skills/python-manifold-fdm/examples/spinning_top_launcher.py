@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
 """
-generate_spinning_top.py — Parametric Python + manifold3d Direct-to-STL Generator
-Track B (python-csg) — Round 2 (Upgraded)
+spinning_top_launcher.py — Parametric Python + manifold3d Direct-to-STL Reference Example
 
-Generates:
+Generates a 5-part 100% 3D-printed Ripcord Rack-and-Pinion Spinning Top & Launcher:
   - top.stl
   - ripcord.stl
   - pinion.stl
   - launcher_body.stl
   - launcher_cap.stl
-  - plates.json (with exact 4x4 assemble_transform matrices)
+  - plates.json (with verified 4x4 assemble_transform matrices)
 
 Verifies:
   - 24-phase involute rack-and-pinion mesh sweep (0.0 mm^3 interference)
-  - All assembled part-to-part boolean clearances (0.0 mm^3 interference)
+  - 3-pose snap-fit engagement sweep (pre=0, mid>0, seated=0) + cantilever strain (<= 1.5% Z-layer)
+  - Full 10-pair assembled part-to-part boolean interference check via kit.verify_pairwise_interferences
   - Exact polyhedral flywheel inertia (k/R >= 0.74, z_cg_ratio <= 0.41, e_xy == 0.0)
-  - Zero degenerate float32 triangles, single-shell watertightness, and <0.05% >55deg overhangs
+  - Closed float32 2-manifold STL export with 0 degenerate triangles
 """
 
 import argparse
@@ -63,10 +63,10 @@ PARAMS = {
 
     # Pinion Geometry (assembled Z coordinates; printed inverted)
     "pinion_prong_h_mm": 4.20,
-    "pinion_lower_journal_d_mm": 16.00,
+    "pinion_lower_journal_d_mm": 15.80,
     "pinion_lower_journal_h_mm": 4.20,
     "pinion_gear_h_mm": 5.20,
-    "pinion_cone_h_mm": 6.20,
+    "pinion_cone_h_mm": 6.60,
     "pinion_upper_journal_d_mm": 11.20,
     "pinion_upper_journal_h_mm": 4.20,
     "pinion_prong_r_in_mm": 4.80,
@@ -98,7 +98,7 @@ PARAMS = {
     # Launcher Housing (2-piece body + cap with +Y ergonomic grip)
     "body_z_bot_asm_mm": 4.40,
     "split_z_asm_mm": 13.40,
-    "cap_z_top_asm_mm": 24.40,
+    "cap_z_top_asm_mm": 24.80,
     "head_r_mm": 24.00,
     "back_rail_y_outer_mm": -24.60,
     "grip_len_y_mm": 82.00,
@@ -202,19 +202,13 @@ def build_pinion(p: dict) -> tuple:
     )
     prong_single = (prong_raw ^ tip_cone) - inner_clear_cone
 
-    # 45-deg trailing release ramp ONLY on the -theta trailing face (rotated to tangent at -ang_span/2)
-    # Build ramp wedge in XZ: cuts from (x_local=0, z=0) diagonally up-and-forward (+x_local, +z) at 45 deg
-    # When rotated by -ang_span/2 around Z and placed at trailing face, it cleanly bevels the trailing edge without notching the tip!
-    r_mid_p = 0.5 * (r_in + r_out)
+    # 45-deg trailing release ramp on the -theta trailing face (angled cleanly out past z1 = 4.20 so no 90-deg ledge remains)
     trail_ang_deg = -0.5 * p["pinion_prong_deg"]
-    # Tangential unit vector pointing into prong (+theta) at trail_ang is (-sin, cos) = (+Y at 0 deg)
-    # In local coords before rotation: +Y points into prong, -Y points out of prong.
-    # Cut y < z * 1.0 - 0.0? Wait: we want bottom edge at y = 1.6mm (leaving 1.6mm flat tip) ramping at 45 deg back to y = 0 at z = 1.6mm!
-    ramp_wedge_2d = kit.ccw_poly([(-3.0, -0.2), (1.6, -0.2), (0.0, 1.4), (-3.0, 1.4)])
+    ramp_wedge_2d = kit.ccw_poly([(-3.0, -0.2), (1.6, -0.2), (-3.0, 4.4)])
     ramp_cut = (
         m3d.Manifold.extrude(m3d.CrossSection([ramp_wedge_2d]), r_out - r_in + 2.0)
         .translate([0.0, 0.0, r_in - 1.0])
-        .rotate([90.0, 0.0, 90.0])  # maps local (y, z, x_rad) -> (x_rad, y, z)!
+        .rotate([90.0, 0.0, 90.0])  # maps local (y, z, x_rad) -> (x_rad, y, z)
         .rotate([0.0, 0.0, trail_ang_deg])
     )
     prong_single = prong_single - ramp_cut
@@ -527,20 +521,17 @@ def build_launcher_body_and_cap(p: dict, y_pitch: float, rack_info: dict, gear_i
         (13.5, -20.0, -1.0),
     ]
     slot_w_x = 6.6
-    slot_z_bot = z_bot + 1.8
+    # Vertical through-slots in launcher_body (0% overhang, positive 90-deg bottom lock sill at z_bot)
     snap_slots = []
     for sx, sy, sdir in snap_locs:
-        y_back = -1.6 * sdir
-        y_nom = +1.6 * sdir
-        y_hook = +2.6 * sdir
-        y_lead = +2.4 * sdir
+        y_back = -1.25 * sdir
+        y_nom = +1.45 * sdir
+        y_mouth = +2.45 * sdir
         yz_pts = [
-            (y_back, slot_z_bot),
-            (y_hook, slot_z_bot),
-            (y_hook, 10.2),
-            (y_nom, 11.2),
-            (y_nom, 12.6),
-            (y_lead, z_split + 0.2),
+            (y_back, z_bot - 0.2),
+            (y_nom, z_bot - 0.2),
+            (y_nom, 12.60),
+            (y_mouth, z_split + 0.2),
             (y_back, z_split + 0.2),
         ]
         slot_m = (
@@ -559,7 +550,7 @@ def build_launcher_body_and_cap(p: dict, y_pitch: float, rack_info: dict, gear_i
         body_asm = body_asm - sl
     body_print = kit.ground_z0(body_asm)
 
-    # 5. Launcher Cap (Z_asm = 13.4 .. 24.4; smooth 45-deg beveled top via hull() -> 0% >55deg overhang!)
+    # 5. Launcher Cap (Z_asm = 13.4 .. 24.8; smooth 45-deg beveled top via hull() -> 0% >55deg overhang)
     cap_main = m3d.Manifold.extrude(head_cs, z_cap_top - z_split - 1.4).translate([0.0, 0.0, z_split])
     slab_bot = m3d.Manifold.extrude(head_cs, 0.2).translate([0.0, 0.0, z_cap_top - 1.5])
     slab_top = m3d.Manifold.extrude(head_cs.offset(-1.4, m3d.JoinType.Round), 0.1).translate([0.0, 0.0, z_cap_top - 0.1])
@@ -567,18 +558,42 @@ def build_launcher_body_and_cap(p: dict, y_pitch: float, rack_info: dict, gear_i
     cap_raw = cap_main + cap_bevel
 
     r_up_bore = 0.5 * p["pinion_upper_journal_d_mm"] + p["clr_journal_radial_mm"]
+    z_cone_top = (
+        p["pinion_prong_h_mm"]
+        + p["pinion_lower_journal_h_mm"]
+        + p["pinion_gear_h_mm"]
+        + p["pinion_cone_h_mm"]
+    )
     cap_pinion_cav = m3d.Manifold.revolve(
         m3d.CrossSection([kit.ccw_poly([
             (0.0, z_split - 0.2),
             (r_gear_pocket, z_split - 0.2),
             (r_gear_pocket, z_split + 0.2),
-            (r_up_bore, 19.8),
+            (r_up_bore, z_cone_top),
             (r_up_bore, z_cap_top + 0.2),
             (0.0, z_cap_top + 0.2),
         ])]),
         circular_segments=64,
     )
     cap_asm = cap_raw - cap_pinion_cav
+
+    # Root-relief pockets in cap underside (open upward in inverted cap_print -> 0% overhang)
+    z_snap_root = 15.60
+    for sx, sy, sdir in snap_locs:
+        pocket_yz = [
+            (-1.25 * sdir, z_split - 0.2),
+            (+2.25 * sdir, z_split - 0.2),
+            (+2.25 * sdir, z_snap_root),
+            (-1.25 * sdir, z_snap_root),
+        ]
+        pocket_m = (
+            m3d.Manifold.extrude(m3d.CrossSection([kit.ccw_poly(pocket_yz)]), slot_w_x)
+            .translate([0.0, 0.0, -0.5 * slot_w_x])
+            .rotate([90.0, 0.0, 0.0])
+            .rotate([0.0, 0.0, 90.0])
+            .translate([sx, sy, 0.0])
+        )
+        cap_asm = cap_asm - pocket_m
 
     pin_r = 0.5 * p["pin_d_mm"]
     pin_l = p["pin_len_mm"]
@@ -588,19 +603,32 @@ def build_launcher_body_and_cap(p: dict, y_pitch: float, rack_info: dict, gear_i
         )
         cap_asm = cap_asm + pin
 
-    arm_w_x = slot_w_x - 2.0 * p["clr_snap_radial_mm"]
+    # Compliant cantilever snap arms (t = 1.25 mm, L = 11.30 mm, delta = 0.60 mm -> eps_Z = 0.88% <= 1.5%)
+    arm_w_x = slot_w_x - 2.0 * 0.25
+    arm_t = 1.25
+    z_shoulder = z_bot - 0.10  # 4.30 mm (0.10 mm axial landing clearance under z_bot = 4.40 mm)
+    z_barb_top = z_shoulder - 0.65  # 3.65 mm (50.9-deg undercut < 55 deg -> 0 mm^2 90-deg overhang!)
+    z_barb_bot = z_barb_top - 0.40
+    z_tip = z_barb_bot - 1.05
+    y_arm_in = 0.00
+    y_arm_out = 1.25
+    y_barb_tip = 2.05
+    delta_snap = y_barb_tip - 1.45  # 0.60 mm deflection past slot wall
+    back_clearance = (y_arm_in - (-1.25))  # 1.25 mm > delta + 0.25 mm
+    snap_length = z_snap_root - z_shoulder
+    snap_eps = kit.cantilever_strain(arm_t, delta_snap, snap_length)
+    assert back_clearance >= delta_snap + 0.25, f"Insufficient snap back room: {back_clearance} < {delta_snap + 0.25}"
+    assert snap_eps <= 0.015, f"Z-layer snap strain too high: {snap_eps:.4f}"
+
     for sx, sy, sdir in snap_locs:
-        y_in = -1.0 * sdir
-        y_beam_out = 1.2 * sdir
-        y_barb_out = 2.35 * sdir
         arm_yz = [
-            (y_in, z_split + 0.4),
-            (y_beam_out, z_split + 0.4),
-            (y_beam_out, 10.6),
-            (y_barb_out, 9.45),
-            (y_barb_out, 8.25),
-            (y_beam_out - 0.4 * sdir, 6.8),
-            (y_in, 6.8),
+            (y_arm_in * sdir, z_snap_root + 0.40),
+            (y_arm_out * sdir, z_snap_root + 0.40),
+            (y_arm_out * sdir, z_shoulder),
+            (y_barb_tip * sdir, z_barb_top),
+            (y_barb_tip * sdir, z_barb_bot),
+            (1.00 * sdir, z_tip),
+            (y_arm_in * sdir, z_tip),
         ]
         arm_m = (
             m3d.Manifold.extrude(m3d.CrossSection([kit.ccw_poly(arm_yz)]), arm_w_x)
@@ -612,7 +640,14 @@ def build_launcher_body_and_cap(p: dict, y_pitch: float, rack_info: dict, gear_i
         cap_asm = cap_asm + arm_m
 
     cap_print = kit.ground_z0(cap_asm.rotate([180.0, 0.0, 0.0]))
-    return body_asm, body_print, cap_asm, cap_print
+    snap_meta = {
+        "arm_thickness_mm": arm_t,
+        "beam_length_mm": round(snap_length, 2),
+        "deflection_mm": round(delta_snap, 2),
+        "back_clearance_mm": round(back_clearance, 2),
+        "z_layer_strain": round(snap_eps, 5),
+    }
+    return body_asm, body_print, cap_asm, cap_print, snap_meta
 
 
 def make_transform_4x4(rot_x_deg: float = 0.0, rot_z_deg: float = 0.0, t_xyz=(0.0, 0.0, 0.0)) -> list:
@@ -661,11 +696,13 @@ def main():
     out_dir = os.path.abspath(args.out_dir)
     os.makedirs(out_dir, exist_ok=True)
 
-    print("=== Building Track B (python-csg) Round 2 Spinning Top & Launcher ===")
+    print("=== Building Python-Manifold3D Spinning Top & Launcher ===")
     pinion_asm, pinion_print, gear_info = build_pinion(PARAMS)
     ripcord_asm, ripcord_print, rack_info, y_pitch, rc_offset = build_ripcord(PARAMS, gear_info)
     top_asm, top_print, z_top_deck = build_top(PARAMS)
-    body_asm, body_print, cap_asm, cap_print = build_launcher_body_and_cap(PARAMS, y_pitch, rack_info, gear_info)
+    body_asm, body_print, cap_asm, cap_print, snap_meta = build_launcher_body_and_cap(
+        PARAMS, y_pitch, rack_info, gear_info
+    )
 
     # 1. Verify 24-phase gear mesh sweep
     mesh_rep = kit.verify_gear_mesh_sweep(
@@ -680,33 +717,31 @@ def main():
     if not mesh_rep["passed"]:
         raise RuntimeError(f"Gear mesh sweep failed: {mesh_rep}")
 
-    # 2. Verify all assembled part-to-part clearances (0.0 mm^3 static interference)
-    pairs = [
-        ("top vs pinion", top_asm, pinion_asm),
-        ("top vs launcher_body", top_asm, body_asm),
-        ("pinion vs launcher_body", pinion_asm, body_asm),
-        ("pinion vs launcher_cap", pinion_asm, cap_asm),
-        ("ripcord vs launcher_body", ripcord_asm, body_asm),
-        ("ripcord vs launcher_cap", ripcord_asm, cap_asm),
-        ("launcher_body vs launcher_cap", body_asm, cap_asm),
-    ]
-    print("\nAssembled Part-to-Part Boolean Checks:")
-    for label, a, b in pairs:
-        iv = float((a ^ b).volume())
-        gap = None
-        try:
-            gap = round(float(a.min_gap(b, 2.0)), 4)
-        except Exception:
-            pass
-        print(f"  - {label:30s}: inter={iv:.6f} mm^3, min_gap={gap} mm")
-        if iv > 1e-4:
-            raise RuntimeError(f"Interference detected in {label}: {iv} mm^3")
+    # 2. Verify 3-pose snap-fit engagement & Z-layer cantilever strain
+    snap_rep = kit.verify_snap_fit_3pose(body_asm, cap_asm, dz_pre=13.0, dz_mid=4.0, dz_seated=0.0)
+    print(f"Snap-Fit Strain & 3-Pose Sweep: {snap_meta} | {snap_rep}")
+    if not snap_rep["passed"]:
+        raise RuntimeError(f"Snap-fit 3-pose check failed: {snap_rep}")
 
-    # 3. Verify Spinning Top Physics
-    top_phys = kit.compute_top_physics([top_asm])
+    # 3. Verify all 10 assembled part-to-part clearances via kit.verify_pairwise_interferences
+    pair_rep = kit.verify_pairwise_interferences({
+        "top": top_asm,
+        "pinion": pinion_asm,
+        "ripcord": ripcord_asm,
+        "launcher_body": body_asm,
+        "launcher_cap": cap_asm,
+    })
+    print("\nAssembled Part-to-Part Boolean Checks (all 10 pairs):")
+    for label, pinfo in pair_rep["pairs"].items():
+        print(f"  - {label:30s}: inter={pinfo['interference_mm3']:.6f} mm^3, min_gap={pinfo['min_gap_mm']} mm")
+    if not pair_rep["passed"]:
+        raise RuntimeError(f"Pairwise interference detected: {pair_rep}")
+
+    # 4. Verify Spinning Top Physics
+    top_phys = kit.compute_mesh_physics([top_asm])
     print(f"\nSpinning Top Physics (assembled spin pose): {top_phys}")
 
-    # 4. Export Clean Binary STLs (0 float32 degenerates, 1 shell)
+    # 5. Export Clean Closed Float32 Binary STLs (1 shell, 0 degenerate triangles)
     parts_export = [
         ("top.stl", top_print),
         ("ripcord.stl", ripcord_print),
@@ -717,12 +752,15 @@ def main():
     print("\nExporting Clean STLs:")
     for fname, m_obj in parts_export:
         fpath = os.path.join(out_dir, fname)
-        rep = kit.write_stl_clean(m_obj, fpath, name=fname, assert_single_shell=True)
+        rep = kit.write_stl_clean(m_obj, fpath, name=fname, assert_single_shell=True, assert_watertight=True)
         bb = m_obj.bounding_box()
         dims = [round(bb[3] - bb[0], 2), round(bb[4] - bb[1], 2), round(bb[5] - bb[2], 2)]
-        print(f"  - {fname:18s}: {rep['triangles']:6d} tris, dropped_slivers={rep['dropped_slivers']}, shells={rep['shells']}, dims={dims}, minZ={bb[2]:.4f}")
+        print(
+            f"  - {fname:18s}: {rep['triangles']:6d} tris, dropped_slivers={rep['dropped_slivers']}, "
+            f"float32_closed={rep['float32_watertight']}, shells={rep['shells']}, dims={dims}, minZ={bb[2]:.4f}"
+        )
 
-    # 5. Compute & verify exact assemble_transform 4x4 matrices for plates.json
+    # 6. Compute & verify exact assemble_transform 4x4 matrices for plates.json
     tf_body = make_transform_4x4(0.0, 0.0, (0.0, 0.0, PARAMS["body_z_bot_asm_mm"]))
     tf_cap = make_transform_4x4(180.0, 0.0, (0.0, 0.0, PARAMS["cap_z_top_asm_mm"]))
     pinion_h = (
@@ -750,7 +788,7 @@ def main():
         verify_assemble_transform(stl_m, tf, exp_m, nm)
 
     plates_manifest = {
-        "project_name": "Python-CSG Round 2 Spinning Top & Launcher",
+        "project_name": "Python-Manifold3D Spinning Top & Launcher",
         "plates": [
             {
                 "id": 1,

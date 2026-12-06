@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-render_stl_views.py — Fast vectorized multi-angle orthographic Z-buffer renderer
+render_stl_views.py — Multi-angle orthographic numpy/PIL Z-buffer renderer
 for STL directories (supports both Binary and ASCII STL, including binary files
 whose 80-byte header begins with 'solid').
 
@@ -126,7 +126,7 @@ def rasterize_orthographic(
     bg_color=(244, 246, 249),
     clip_y_lt: float = None,
 ) -> Image.Image:
-    """Fast vectorized scanline/bounding-box barycentric Z-buffer rasterizer."""
+    """Scanline/bounding-box barycentric numpy/PIL Z-buffer rasterizer."""
     if tris.shape[0] == 0:
         return Image.new("RGB", (width, height), bg_color)
 
@@ -138,32 +138,33 @@ def rasterize_orthographic(
 
     right, up, fwd = compute_view_basis(eye_dir, up_hint)
 
-    # Triangle face normals & lighting
-    e1 = t[:, 1, :] - t[:, 0, :]
-    e2 = t[:, 2, :] - t[:, 0, :]
+    # Triangle face normals & lighting (use float64 einsum to avoid macOS Accelerate matmul warnings)
+    e1 = t[:, 1, :].astype(np.float64) - t[:, 0, :].astype(np.float64)
+    e2 = t[:, 2, :].astype(np.float64) - t[:, 0, :].astype(np.float64)
     normals = np.cross(e1, e2)
     nlen = np.linalg.norm(normals, axis=1, keepdims=True)
     normals = np.divide(normals, np.maximum(nlen, 1e-12))
 
     # Two-light + rim shading relative to camera
-    light1 = normalize(fwd * 0.65 + right * 0.45 + up * 0.60)
-    light2 = normalize(fwd * 0.40 - right * 0.60 - up * 0.25)
-    d1 = np.maximum(0.0, normals @ light1)
-    d2 = np.maximum(0.0, normals @ light2)
+    light1 = normalize(fwd * 0.65 + right * 0.45 + up * 0.60).astype(np.float64)
+    light2 = normalize(fwd * 0.40 - right * 0.60 - up * 0.25).astype(np.float64)
+    fwd64 = fwd.astype(np.float64)
+    d1 = np.maximum(0.0, np.einsum("ij,j->i", normals, light1))
+    d2 = np.maximum(0.0, np.einsum("ij,j->i", normals, light2))
     # Also subtle two-sided highlight if interior cutaway
-    back_facing = (normals @ fwd) < 0
+    back_facing = np.einsum("ij,j->i", normals, fwd64) < 0
     if clip_y_lt is not None:
-        d_back = np.maximum(0.0, (-normals) @ light1) * 0.45
+        d_back = np.maximum(0.0, np.einsum("ij,j->i", -normals, light1)) * 0.45
         intensity = np.where(back_facing, 0.22 + d_back, 0.26 + 0.62 * d1 + 0.22 * d2)
     else:
         intensity = 0.26 + 0.62 * d1 + 0.22 * d2
     intensity = np.clip(intensity, 0.12, 1.15)
 
     # Project vertices
-    rel = t - center[None, None, :]
-    px_x = rel @ right
-    px_y = rel @ up
-    px_z = rel @ fwd  # larger = closer to camera
+    rel = (t - center[None, None, :]).astype(np.float64)
+    px_x = np.einsum("ijk,k->ij", rel, right.astype(np.float64)).astype(np.float32)
+    px_y = np.einsum("ijk,k->ij", rel, up.astype(np.float64)).astype(np.float32)
+    px_z = np.einsum("ijk,k->ij", rel, fwd64).astype(np.float32)  # larger = closer to camera
 
     # Scale to fit viewport with 12% margin
     scale = min(width, height) * 0.84 / max(span, 1e-4)

@@ -11,7 +11,7 @@ Modular [Agent Skills](https://agentskills.io) and engineering scripts for desig
 This repository equips coding agents (Antigravity, Gemini CLI, Claude Code, Codex, etc.) with domain-specific FDM 3D printing workflows, solid-mechanics formulas, visual inspection renderers, and Bambu Studio `.3mf` packaging tools across four specialized skills:
 
 1. **[`openscad-fdm-modeling`](.agents/skills/openscad-fdm-modeling/SKILL.md)** — Parametric OpenSCAD + BOSL2 CAD with anchor-based geometry, layer-height quantization, teardrop horizontal bores, strain-budgeted snap-fits, 4-element clocked screw-locks, multi-plate `.3mf` builds, LEGO-style PDF assembly manuals, and automated overhang/slicer auditing.
-2. **[`python-manifold-fdm`](.agents/skills/python-manifold-fdm/SKILL.md)** — Direct-to-STL parametric CAD in Python (`manifold3d` + `numpy`) **without OpenSCAD**. Provides `< 0.2 s` builds, profile-shifted involute gear & rack generators, BOSL2-style DFM primitives, float32-sliver-free STL export, 24-phase boolean interference sweeps, polyhedral inertia/COM optimization, and a vectorized multi-angle STL renderer (`render_stl_views.py`).
+2. **[`python-manifold-fdm`](.agents/skills/python-manifold-fdm/SKILL.md)** — Direct-to-STL parametric CAD in Python (`manifold3d` + `numpy`) **without OpenSCAD**. Provides `< 0.25 s` builds, profile-shifted involute gear & rack generators, BOSL2-style DFM primitives, sliver-stripped closed float32 STL export, 24-phase boolean interference sweeps, snap-fit strain/3-pose checks, polyhedral inertia/COM optimization, and a `numpy`/PIL multi-angle STL renderer (`render_stl_views.py`).
 3. **[`fdm-surface-texturing`](.agents/skills/fdm-surface-texturing/SKILL.md)** — Applies watertight procedural or heightmap 3D surface displacement (wood grain, leather, knurling, stone, fabric) in-place to `.3mf` projects and `.stl` meshes while preserving flat `Z = 0` bases, slicer configs, negative modifiers, and MMU painted parts.
 4. **[`fdm-logo-signage`](.agents/skills/fdm-logo-signage/SKILL.md)** — Converts 2D logos, emblems, and multi-color raster/vector artwork (`PNG`, `JPG`, `WEBP`, `SVG`) into color-separated 3D-printable signs, marquetry inlays, hidden dovetail splits, and removable wall-alignment stencils.
 
@@ -54,21 +54,21 @@ Defaults target the **Bambu Lab X2D** (`256 × 256 × 260 mm` single-nozzle / `2
 
 #### Reference Output: `python-manifold-fdm` Ripcord Spinning Top & Launcher
 
-Built end-to-end in **0.14 s** without OpenSCAD via [`.agents/skills/python-manifold-fdm/examples/spinning_top_launcher.py`](.agents/skills/python-manifold-fdm/examples/spinning_top_launcher.py):
+Built end-to-end in **0.20 s** without OpenSCAD via [`.agents/skills/python-manifold-fdm/examples/spinning_top_launcher.py`](.agents/skills/python-manifold-fdm/examples/spinning_top_launcher.py):
 
 | Bambu `.3mf` 3D Assembly View | Multi-Angle & X-Section Inspection (`top.stl`) |
 | :---: | :---: |
 | ![Assembled Spinning Top and Launcher](docs/images/spinning_top_assembly.png) | ![Top Multi-Angle and Cross-Section Views](docs/images/spinning_top_multi_view.png) |
 
 **Measured Engineering Output**:
-- **5 watertight STLs** (`21,588` total triangles, `0` degenerate slivers, `0` non-manifold edges, all grounded at `min_z = 0.000 mm`)
-- **24-phase gear mesh + 7 assembled boolean checks**: `0.000000 mm³` interference (`m = 1.60 mm`, `Z_p = 12` profile-shifted, `Z_rack = 25`)
-- **Exact polyhedral spin physics (`top.stl`)**: `OD = 56.0 mm`, `31.84 g` PLA, `e_xy = 0.0000 mm`, `k / R = 0.7513`, `z_cg / H = 0.3791`, `0.00%` `>55°` overhang
+- **5 closed 2-manifold STLs** (`21,354` exported triangles, `0` degenerate triangles, `0` non-manifold edges, all grounded at `min_z = 0.000 mm`)
+- **24-phase gear mesh + 3-pose snap-fit + all 10 part-pair boolean checks**: `0.000000 mm³` static/mesh interference (`m = 1.60 mm`, `Z_p = 12` profile-shifted, `Z_rack = 25`), compliant `0.88%` Z-strain snap clips (`mid_throat = 13.82 mm³`, `seated = 0.0 mm³`)
+- **Exact polyhedral spin physics (`top.stl`)**: `OD = 56.0 mm`, `31.84 g` PLA, `e_xy = 0.0000 mm`, `k / R = 0.7513`, `z_cg / H = 0.3791`, `0.0 mm²` `>55°` overhangs across all 5 parts (`0` critical issues & `0` warnings in `audit_fdm_project.py`)
 
 #### Run the Example Pipeline Yourself
 
 ```bash
-# 1. Generate parametric STLs + plates.json (~0.14 s)
+# 1. Generate parametric STLs + plates.json (~0.20 s)
 .venv/bin/python .agents/skills/python-manifold-fdm/examples/spinning_top_launcher.py \
   --out-dir my_spinning_top
 

@@ -1,18 +1,20 @@
 """
-manifold_fdm_kit.py — Reusable Python + manifold3d FDM Design Kit (Track B Round 2).
+manifold_fdm_kit.py — Reusable Python + manifold3d FDM Design Kit.
 
-Solves Round 1 friction points:
+Provides:
 1. Auto-CCW CrossSection winding guard (prevents silent CW exclusions).
-2. Degenerate-free float32 STL exporter (eliminates float32-collapsed sliver edges).
-3. Exact profile-shifted involute spur gear & matching rack generators.
-4. BOSL2-inspired positioning/DFM primitives (ground_z0, chamfered_cylinder,
-   teardrop_bore, polar_pattern, xy_snap_cantilever).
-5. Built-in 24-phase boolean interference sweep + exact tetrahedral inertia/spin
-   physics verifier.
+2. Float32-sliver-free STL exporter with post-strip float32 closed-manifold verification.
+3. Profile-shifted involute spur gear & matching rack generators.
+4. BOSL2-inspired positioning and DFM primitives (ground_z0, center_xy, polar_union,
+   chamfered_cylinder, rounded_rect_cs, teardrop_bore).
+5. Snap-fit strain budgeting (`cantilever_strain`), 3-pose boolean snap sweep,
+   24-phase gear mesh sweep, pairwise clash checker, and exact tetrahedral physics.
 """
 
+from collections import Counter
 import math
 import struct
+import warnings
 import numpy as np
 import manifold3d as m3d
 
@@ -97,8 +99,7 @@ def rounded_rect_cs(w: float, d: float, r: float, seg_per_corner: int = 10) -> m
 def teardrop_bore(r: float, length: float, segments: int = 48) -> m3d.Manifold:
     """Horizontal Y-axis teardrop bore (45-deg self-supporting crown along +Z), centered at origin."""
     pts = []
-    # Bottom 270 deg from -45 deg to 225 deg? Wait: crown meets at (0, r*sqrt(2)) at +-45 deg from +Z
-    # Angles in XZ plane: 45 deg = (+r/sqrt2, +r/sqrt2), 135 deg = (-r/sqrt2, +r/sqrt2)
+    # Lower 270-deg arc from 135 deg to 405 deg in XY; 45-deg gable peak sits at (0, +r*sqrt(2)).
     a_start = math.radians(135.0)
     a_end = math.radians(405.0)
     for i in range(segments + 1):
@@ -106,7 +107,8 @@ def teardrop_bore(r: float, length: float, segments: int = 48) -> m3d.Manifold:
         pts.append((r * math.cos(a), r * math.sin(a)))
     pts.append((0.0, r * math.sqrt(2.0)))
     cs = m3d.CrossSection([ccw_poly(pts)])
-    return m3d.Manifold.extrude(cs, length).translate([0.0, 0.0, -0.5 * length]).rotate([-90.0, 0.0, 0.0])
+    # Rotate +90 deg around X so 2D +Y maps to +Z (crown up) and extrusion Z maps to -Y..+Y.
+    return m3d.Manifold.extrude(cs, length).translate([0.0, 0.0, -0.5 * length]).rotate([90.0, 0.0, 0.0])
 
 
 def auto_profile_shift(z_teeth: int, pressure_angle_deg: float = 20.0) -> float:
@@ -127,11 +129,20 @@ def involute_gear_2d(
     involute_steps: int = 10,
 ) -> tuple:
     """
-    Generate exact involute spur gear 2D polygon with optional profile shift & backlash.
+    Generate involute spur gear 2D polygon with optional profile shift & backlash.
+    Uses exact involute flanks above the base circle `rb` and radial root transitions
+    down to `rf` (no trochoidal root fillet; keep `profile_shift > 0` for `z_teeth < 17`).
     Returns (ccw_points, info_dict).
     """
     if profile_shift is None:
         profile_shift = auto_profile_shift(z_teeth, pressure_angle_deg)
+    elif profile_shift <= 0.0 and z_teeth < 17:
+        warnings.warn(
+            f"involute_gear_2d: z_teeth={z_teeth} < 17 with profile_shift={profile_shift} "
+            "omits trochoidal undercut relief and risks tooth-root interference.",
+            UserWarning,
+            stacklevel=2,
+        )
 
     alpha = math.radians(pressure_angle_deg)
     rp = 0.5 * m * z_teeth
@@ -225,7 +236,17 @@ def involute_rack_profile_2d(
     w_pitch = 0.5 * p - backlash_tangential
     dx_a = ha * math.tan(alpha)
     dx_f = hf * math.tan(alpha)
-    half_top = max(0.15, 0.5 * w_pitch - dx_a)
+    raw_half_top = 0.5 * w_pitch - dx_a
+    if raw_half_top < 0.15:
+        warnings.warn(
+            f"involute_rack_profile_2d: tooth tip half-width ({raw_half_top:.4f} mm) clamped to 0.15 mm "
+            f"(backlash_tangential={backlash_tangential} mm).",
+            UserWarning,
+            stacklevel=2,
+        )
+        half_top = 0.15
+    else:
+        half_top = raw_half_top
     half_bot = 0.5 * w_pitch + dx_f
 
     pts = []
@@ -262,10 +283,42 @@ def involute_rack_profile_2d(
     return ccw_poly(pts), info
 
 
+def verify_float32_triangles_closed(tris: np.ndarray) -> dict:
+    """Verify every undirected edge in float32 triangle array is shared by 2 opposite half-edges."""
+    if tris.shape[0] == 0:
+        return {"float32_watertight": False, "open_edges": 0, "non_manifold_edges": 0, "winding_errors": 0}
+    pts = tris.reshape(-1, 3)
+    _, inv = np.unique(pts, axis=0, return_inverse=True)
+    tri_idx = inv.reshape(-1, 3)
+
+    undirected = Counter()
+    directed = Counter()
+    for a, b, c in tri_idx:
+        a, b, c = int(a), int(b), int(c)
+        if a == b or b == c or c == a:
+            continue
+        for u, v in ((a, b), (b, c), (c, a)):
+            directed[(u, v)] += 1
+            undirected[(u, v) if u < v else (v, u)] += 1
+
+    open_edges = sum(1 for cnt in undirected.values() if cnt == 1)
+    non_manifold_edges = sum(1 for cnt in undirected.values() if cnt > 2)
+    winding_errors = sum(
+        1 for (u, v), cnt in undirected.items()
+        if cnt == 2 and (directed[(u, v)] != 1 or directed[(v, u)] != 1)
+    )
+    return {
+        "float32_watertight": (open_edges == 0 and non_manifold_edges == 0 and winding_errors == 0),
+        "open_edges": int(open_edges),
+        "non_manifold_edges": int(non_manifold_edges),
+        "winding_errors": int(winding_errors),
+    }
+
+
 def check_mesh_float32_clean(m: m3d.Manifold, name: str = "part") -> tuple:
     """
-    Convert manifold to float32 triangle array and strip any float32-collapsed
-    degenerate triangles (returning clean (N, 3, 3) float32 tris and topology report).
+    Convert manifold to float32 triangle array, strip any float32-collapsed
+    degenerate triangles, and verify the post-strip float32 mesh remains closed/2-manifold.
     """
     mesh = m.to_mesh()
     verts = np.asarray(mesh.vert_properties[:, :3], dtype=np.float32)
@@ -286,6 +339,7 @@ def check_mesh_float32_clean(m: m3d.Manifold, name: str = "part") -> tuple:
     dropped = int(np.sum(~keep))
     tris_clean = tris[keep]
     normals = np.divide(cross[keep], np.maximum(area2[keep, None], 1e-12)).astype(np.float32)
+    topo = verify_float32_triangles_closed(tris_clean)
 
     return tris_clean, normals, {
         "name": name,
@@ -294,14 +348,26 @@ def check_mesh_float32_clean(m: m3d.Manifold, name: str = "part") -> tuple:
         "manifold_status": str(m.status()),
         "volume_mm3": round(float(m.volume()), 3),
         "shells": int(len(m.decompose())),
+        **topo,
     }
 
 
-def write_stl_clean(m: m3d.Manifold, path: str, name: str = "part", assert_single_shell: bool = True) -> dict:
-    """Export binary STL after verifying single shell (optional) and stripping float32 slivers."""
+def write_stl_clean(
+    m: m3d.Manifold,
+    path: str,
+    name: str = "part",
+    assert_single_shell: bool = True,
+    assert_watertight: bool = True,
+) -> dict:
+    """Export binary STL after verifying single shell and closed float32 manifoldness post-strip."""
     tris, normals, rep = check_mesh_float32_clean(m, name=name)
     if assert_single_shell and rep["shells"] != 1:
         raise RuntimeError(f"{name}: expected 1 connected shell, got {rep['shells']}")
+    if assert_watertight and not rep["float32_watertight"]:
+        raise RuntimeError(
+            f"{name}: float32 mesh is not closed after stripping {rep['dropped_slivers']} slivers: "
+            f"open={rep['open_edges']}, nm={rep['non_manifold_edges']}, wind={rep['winding_errors']}"
+        )
     with open(path, "wb") as f:
         header = f"manifold_fdm_kit:{name}".encode("ascii", errors="ignore")[:80].ljust(80, b"\x00")
         f.write(header)
@@ -311,8 +377,48 @@ def write_stl_clean(m: m3d.Manifold, path: str, name: str = "part", assert_singl
     return rep
 
 
+def cantilever_strain(t_mm: float, delta_mm: float, length_mm: float) -> float:
+    """Compute rectangular cantilever max bending strain eps = 1.5 * t * delta / L^2."""
+    if length_mm <= 0.0:
+        raise ValueError("length_mm must be positive")
+    return 1.5 * t_mm * delta_mm / (length_mm * length_mm)
+
+
+def verify_snap_fit_3pose(
+    body: m3d.Manifold,
+    cap: m3d.Manifold,
+    dz_pre: float,
+    dz_mid: float,
+    dz_seated: float = 0.0,
+    tol_mm3: float = 1e-4,
+    min_mid_interference_mm3: float = 0.5,
+) -> dict:
+    """
+    Verify 3-pose snap-fit engagement along +Z:
+      - pre-entry (dz_pre): 0 interference
+      - mid-throat (dz_mid): > min_mid_interference_mm3 (proves real snap deflection)
+      - seated (dz_seated): 0 rigid clash
+    """
+    pre_vol = float((body ^ cap.translate([0.0, 0.0, dz_pre])).volume())
+    mid_vol = float((body ^ cap.translate([0.0, 0.0, dz_mid])).volume())
+    seated_vol = float((body ^ cap.translate([0.0, 0.0, dz_seated])).volume())
+    pre_vol = 0.0 if abs(pre_vol) < 1e-9 else pre_vol
+    seated_vol = 0.0 if abs(seated_vol) < 1e-9 else seated_vol
+    passed = (pre_vol <= tol_mm3) and (mid_vol >= min_mid_interference_mm3) and (seated_vol <= tol_mm3)
+    return {
+        "passed": passed,
+        "pre_entry_mm3": round(pre_vol, 6),
+        "mid_throat_mm3": round(mid_vol, 6),
+        "seated_mm3": round(seated_vol, 6),
+    }
+
+
 def compute_mesh_physics(manifolds, density_g_mm3: float = PLA_DENSITY_G_MM3) -> dict:
-    """Compute exact polyhedral mass, COM, Izz, and k/R for a Manifold or list of Manifolds."""
+    """
+    Compute exact polyhedral mass, COM, Izz, and k/R for a Manifold or list of Manifolds.
+    Note: `radial_com_ecc_mm` measures radial distance from the world Z axis (x=0, y=0),
+    assuming rotationally symmetric parts are centered on the origin.
+    """
     if not isinstance(manifolds, (list, tuple)):
         manifolds = [manifolds]
     combined = manifolds[0]
@@ -358,6 +464,7 @@ def compute_mesh_physics(manifolds, density_g_mm3: float = PLA_DENSITY_G_MM3) ->
     }
 
 
+# Backwards-compatible alias kept for scripts referencing spinning-top nomenclature.
 compute_top_physics = compute_mesh_physics
 
 
@@ -371,13 +478,18 @@ def verify_pairwise_interferences(named_manifolds: dict, tol_mm3: float = 1e-4) 
             na, nb = names[i], names[j]
             ma, mb = named_manifolds[na], named_manifolds[nb]
             iv = float((ma ^ mb).volume())
+            iv_clean = 0.0 if abs(iv) < 1e-9 else iv
             gap = None
+            gap_err = None
             try:
                 gap = round(float(ma.min_gap(mb, 2.0)), 4)
-            except Exception:
-                pass
-            max_inter = max(max_inter, iv)
-            pairs[f"{na} ^ {nb}"] = {"interference_mm3": round(iv, 6), "min_gap_mm": gap}
+            except (AttributeError, RuntimeError, TypeError) as exc:
+                gap_err = str(exc)
+            max_inter = max(max_inter, iv_clean)
+            entry = {"interference_mm3": round(iv_clean, 6), "min_gap_mm": gap}
+            if gap_err is not None:
+                entry["min_gap_error"] = gap_err
+            pairs[f"{na} ^ {nb}"] = entry
     return {
         "passed": max_inter <= tol_mm3,
         "max_interference_mm3": round(max_inter, 6),
@@ -400,6 +512,7 @@ def verify_gear_mesh_sweep(
     """
     max_vol = 0.0
     min_gap_val = float("inf")
+    gap_errors = []
     dtheta = 360.0 / z_teeth
     sign = 1.0 if rack_side == "-Y" else -1.0
     for i in range(steps):
@@ -407,15 +520,19 @@ def verify_gear_mesh_sweep(
         p_rot = pinion_at_origin.rotate([0.0, 0.0, sign * frac * dtheta])
         r_shift = rack_aligned.translate([frac * circular_pitch, 0.0, 0.0])
         inter_vol = float((p_rot ^ r_shift).volume())
+        inter_vol = 0.0 if abs(inter_vol) < 1e-9 else inter_vol
         max_vol = max(max_vol, inter_vol)
         try:
             gap = float(p_rot.min_gap(r_shift, 2.0))
             min_gap_val = min(min_gap_val, gap)
-        except Exception:
-            pass
-    return {
+        except (AttributeError, RuntimeError, TypeError) as exc:
+            gap_errors.append(str(exc))
+    out = {
         "phases_checked": steps,
         "max_interference_mm3": round(max_vol, 6),
         "min_gap_mm": round(min_gap_val, 4) if min_gap_val < float("inf") else None,
         "passed": max_vol <= 1e-4,
     }
+    if gap_errors:
+        out["min_gap_error"] = gap_errors[0]
+    return out
