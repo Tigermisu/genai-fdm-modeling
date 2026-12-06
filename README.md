@@ -1,6 +1,6 @@
-# GenAI FDM Modeling — Agent Skills for OpenSCAD, BOSL2 & Bambu Studio
+# GenAI FDM Modeling — Agent Skills for OpenSCAD, Python Manifold3D & Bambu Studio
 
-A collection of modular [Agent Skills](https://agentskills.io) and engineering scripts for designing, validating, texturing, documenting, and exporting 3D-printable parametric CAD models in **OpenSCAD + BOSL2** — tuned for enclosed CoreXY / dual-nozzle FDM printers (with Bambu Lab X2D / Bambu Studio `.3mf` automation).
+A collection of modular [Agent Skills](https://agentskills.io) and engineering scripts for designing, validating, texturing, documenting, and exporting 3D-printable parametric CAD models in **OpenSCAD + BOSL2** or **Python + `manifold3d`** — tuned for enclosed CoreXY / dual-nozzle FDM printers (with Bambu Lab X2D / Bambu Studio `.3mf` automation).
 
 ---
 
@@ -22,6 +22,12 @@ Applies procedural or heightmap 3D surface displacement (wood grain, leather, kn
 Converts 2D business logos, emblems, badges, and multi-color raster/vector artwork (`PNG`, `JPG`, `WEBP`, `SVG`) into parametric, color-separated 3D-printable signs and marquetry inlays:
 - Zero-dependency sub-pixel spectral unmixing vectorizer ([`vectorize_artwork.py`](.agents/skills/fdm-logo-signage/scripts/vectorize_artwork.py)).
 - Hidden dovetail splitting for oversized spans, removable spirit-level wall alignment stencils, and multi-plate layout verification ([`verify_signage_plates.py`](.agents/skills/fdm-logo-signage/scripts/verify_signage_plates.py)).
+
+### 4. [`python-manifold-fdm`](.agents/skills/python-manifold-fdm/SKILL.md)
+Direct-to-STL parametric mechanical CAD, kinematic clash verification, and physics optimization in Python (`manifold3d` + `numpy`) without OpenSCAD:
+- **Reusable CSG & DFM Kit** ([`scripts/manifold_fdm_kit.py`](.agents/skills/python-manifold-fdm/scripts/manifold_fdm_kit.py)): Auto-CCW `CrossSection` guards, BOSL2-style grounding/teardrop/chamfer builders, profile-shifted involute gear & matching rack generators, float32-sliver-free binary STL export (`0` degenerate triangles), multi-phase boolean clash sweeps, and exact tetrahedral inertia/COM physics checks.
+- **Vectorized STL Multi-Angle Renderer** ([`scripts/render_stl_views.py`](.agents/skills/python-manifold-fdm/scripts/render_stl_views.py)): Zero-OpenSCAD orthographic + plane-clipped `X-SECTION` PNG preview generator.
+- **Reference Assembly** ([`examples/spinning_top_launcher.py`](.agents/skills/python-manifold-fdm/examples/spinning_top_launcher.py)): 5-part ripcord rack-and-pinion spinning top & launcher (`0.138 s` CSG build + 24-phase gear sweep + 7-pair clash checks).
 
 ---
 
@@ -45,7 +51,7 @@ cp genai-fdm-modeling/AGENTS.md <your-3d-workspace>/AGENTS.md
 ## Prerequisites
 
 - **OpenSCAD** (2024/2025 snapshot with `--backend=Manifold` recommended) + **[BOSL2](https://github.com/BelfrySCAD/BOSL2)** installed on your `OPENSCADPATH` (or via a local OpenSCAD REST API server).
-- **Python 3.9+** (standard library only for `audit_fdm_project.py`, `build_bambu_multiplate_3mf.py`, `render_3mf_assembly_view.py`, and `build_lego_assembly_manual.py`; `Pillow` / `numpy` optional for image vectorization).
+- **Python 3.9+** (standard library only for `audit_fdm_project.py`, `build_bambu_multiplate_3mf.py`, `render_3mf_assembly_view.py`, and `build_lego_assembly_manual.py`; `manifold3d`, `numpy`, and `Pillow` for `python-manifold-fdm` or image vectorization).
 - **Bambu Studio** (optional, for slicing exported `.3mf` plates and resolving official system filament presets on macOS/Linux/Windows).
 - **Google Chrome / Chromium** (optional, headless `--print-to-pdf` backend for `build_lego_assembly_manual.py`).
 - **Node.js 18+** (optional, for `fdm-surface-texturing` / `stlTexturizer` scripts).

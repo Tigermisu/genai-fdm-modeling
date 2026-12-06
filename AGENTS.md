@@ -1,11 +1,13 @@
 # Project Guidelines: 3D Modeling & FDM 3D Printing — Bambu Lab X2D
 
-This project designs, validates, and exports parametric 3D-printable parts and mechanical components for FDM 3D printing on a **Bambu Lab X2D** dual-nozzle enclosed CoreXY printer using OpenSCAD and BOSL2.
+This project designs, validates, and exports parametric 3D-printable parts and mechanical components for FDM 3D printing on a **Bambu Lab X2D** dual-nozzle enclosed CoreXY printer using **OpenSCAD + BOSL2** or **Python + `manifold3d`**.
 
 ## Active Skills
 
 - **`openscad-fdm-modeling`** ([`.agents/skills/openscad-fdm-modeling/SKILL.md`](.agents/skills/openscad-fdm-modeling/SKILL.md)):
   Provides end-to-end guidance for OpenSCAD parametric design with BOSL2, Design for Additive Manufacturing (DFM) rules tuned for the Bambu Lab X2D (CoreXY, dual-nozzle, 65 °C heated chamber), interactive project scoping, automated multi-angle visual inspection rendering, and manifold mesh export.
+- **`python-manifold-fdm`** ([`.agents/skills/python-manifold-fdm/SKILL.md`](.agents/skills/python-manifold-fdm/SKILL.md)):
+  Provides end-to-end direct-to-STL parametric CAD in Python (`manifold3d` + `numpy`) without OpenSCAD — including involute gear/rack generators, BOSL2-style DFM primitives, float32-sliver-free STL export, multi-phase boolean interference sweeps, polyhedral inertia/COM optimization, and vectorized multi-angle STL preview rendering (`render_stl_views.py`).
 - **`fdm-surface-texturing`** ([`.agents/skills/fdm-surface-texturing/SKILL.md`](.agents/skills/fdm-surface-texturing/SKILL.md)):
   Provides the end-to-end pipeline, reusable `.3mf` inspection/verification scripts, and numerical/manifold safeguards for applying 3D surface textures (wood grain, leather, knurling, stone, custom heightmaps) in-place to Bambu Studio `.3mf` projects and `.stl` meshes while preserving flat `Z = 0` bottoms, untouched slicer settings, negative modifiers, MMU painted sub-parts, and mating clearances.
 - **`fdm-logo-signage`** ([`.agents/skills/fdm-logo-signage/SKILL.md`](.agents/skills/fdm-logo-signage/SKILL.md)):
@@ -13,7 +15,8 @@ This project designs, validates, and exports parametric 3D-printable parts and m
 
 ### Agent Directives
 1. **Always Follow the Active Skills**:
-   - For 3D CAD modeling, OpenSCAD script writing/editing (`.scad`), FDM printability auditing, tolerance fitting, or exporting new `.stl`/`.3mf` files, pre-load and strictly follow [`.agents/skills/openscad-fdm-modeling/SKILL.md`](.agents/skills/openscad-fdm-modeling/SKILL.md).
+   - For OpenSCAD CAD modeling (`.scad` / BOSL2 hardware threads & screws / Customizer-ready models), FDM printability auditing, tolerance fitting, or exporting `.stl`/`.3mf` files, pre-load and strictly follow [`.agents/skills/openscad-fdm-modeling/SKILL.md`](.agents/skills/openscad-fdm-modeling/SKILL.md).
+   - For direct-to-STL Python CAD (`manifold3d` + `numpy`), high-iteration kinematic assemblies, in-script inertia/physics optimization, or headless workflows without OpenSCAD, pre-load and strictly follow [`.agents/skills/python-manifold-fdm/SKILL.md`](.agents/skills/python-manifold-fdm/SKILL.md).
    - For applying 3D surface displacement/textures (wood grain, leather, knurling, stone, relief) to existing `.3mf` or `.stl` models, pre-load and strictly follow [`.agents/skills/fdm-surface-texturing/SKILL.md`](.agents/skills/fdm-surface-texturing/SKILL.md).
    - For converting 2D business logos, emblems, crests, wall lettering, or multi-color images into multi-part 3D-printable signage or marquetry inlays, pre-load and strictly follow [`.agents/skills/fdm-logo-signage/SKILL.md`](.agents/skills/fdm-logo-signage/SKILL.md) alongside `openscad-fdm-modeling`.
 2. **Project Subfolder Organization (Never Root)**:
