@@ -136,22 +136,34 @@ echo "⚠️  REST API not reachable at $API_URL (or blocked by sandbox). Fallin
 if [ -z "${OPENSCADPATH:-}" ]; then
   SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
   REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
+  _PATHS=""
+  [ -d "$HOME/Documents/OpenSCAD/libraries" ] && _PATHS="$HOME/Documents/OpenSCAD/libraries"
   if [ -d "$REPO_ROOT/openscad-playground-api/libs" ]; then
-    export OPENSCADPATH="$REPO_ROOT/openscad-playground-api/libs"
+    _PATHS="${_PATHS:+${_PATHS}:}$REPO_ROOT/openscad-playground-api/libs"
   fi
+  [ -n "$_PATHS" ] && export OPENSCADPATH="$_PATHS"
 fi
 
-# Locate OpenSCAD binary
+# Locate OpenSCAD binary — prefer Manifold-capable OpenSCAD 2025+ (Snapshot/Nightly/CLI) over legacy 2021.01
 OPENSCAD_CMD=""
-if [ -n "${OPENSCAD_BIN:-}" ] && command -v "$OPENSCAD_BIN" >/dev/null 2>&1; then
-  OPENSCAD_CMD="$OPENSCAD_BIN"
-elif command -v openscad >/dev/null 2>&1; then
-  OPENSCAD_CMD="openscad"
-elif [ -x "/Applications/OpenSCAD.app/Contents/MacOS/OpenSCAD" ]; then
-  OPENSCAD_CMD="/Applications/OpenSCAD.app/Contents/MacOS/OpenSCAD"
-elif [ -x "/Applications/OpenSCAD-Nightly.app/Contents/MacOS/OpenSCAD" ]; then
-  OPENSCAD_CMD="/Applications/OpenSCAD-Nightly.app/Contents/MacOS/OpenSCAD"
-fi
+_CANDIDATES=()
+[ -n "${OPENSCAD_BIN:-}" ] && _CANDIDATES+=("$OPENSCAD_BIN")
+_CANDIDATES+=(
+  "/Applications/OpenSCAD-Snapshot.app/Contents/MacOS/OpenSCAD"
+  "/Applications/OpenSCAD-Nightly.app/Contents/MacOS/OpenSCAD"
+  "openscad"
+  "/Applications/OpenSCAD.app/Contents/MacOS/OpenSCAD"
+)
+for _cand in "${_CANDIDATES[@]}"; do
+  if command -v "$_cand" >/dev/null 2>&1 || [ -x "$_cand" ]; then
+    if "$_cand" --help 2>&1 | grep -q "Manifold"; then
+      OPENSCAD_CMD="$_cand"
+      break
+    elif [ -z "$OPENSCAD_CMD" ]; then
+      OPENSCAD_CMD="$_cand"
+    fi
+  fi
+done
 
 if [ -z "$OPENSCAD_CMD" ]; then
   echo "Error: Neither the REST API service nor the local OpenSCAD binary could be found."

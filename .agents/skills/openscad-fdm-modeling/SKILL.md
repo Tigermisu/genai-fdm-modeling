@@ -57,6 +57,7 @@ Before writing OpenSCAD geometry, prompt the user with `ask_question` whenever r
 - **Joint & fastener types**: `M3/M4/M5` heat-set inserts vs. captive nuts vs. **glue-free snap-fits** (serviceable vs. permanent toy-grade) vs. **clocked screw locks**.
 - **Fit tolerances**: Press fit (`0.12 mm`), sliding fit (`0.25 mm`), or loose drop-in (`0.40 mm`).
 - **Nozzle diameter (`0.2 / 0.4 / 0.6 / 0.8 mm`), material choice, chamber temp, and dual-nozzle assignment** (TPU **must** use Main/Left).
+- **Assembly guide format** *(for any multi-part print requiring assembly)*: Ask whether the user wants a **compact single-sheet PNG assembly card** *(recommended for simple 2–4 part / 1–2 step builds)*, a **full multi-page LEGO-style PDF booklet** *(recommended for complex 5+ part / 3+ step builds)*, or to skip.
 
 ---
 
@@ -66,6 +67,7 @@ Before writing OpenSCAD geometry, prompt the user with `ask_question` whenever r
 Use `include <BOSL2/std.scad>` (plus `screws.scad`, `gears.scad`, `threading.scad` as needed):
 - Prefer anchor-based positioning (`attach()`, `position()`, `up()`, `down()`, `left()`, `right()`, `fwd()`, `back()`) over fragile coordinate chains.
 - Use `cuboid(..., rounding=r, edges=...)` or `cyl(..., chamfer=c)` instead of `minkowski()`.
+- **Smooth Curved Lofting**: For any smooth curved lofted surface (enclosures, ergonomic grips, shrouds, ducts, organic bodies, vehicles — horizontal or vertical loft axes), densify sparse stations with monotone cubic Hermite (PCHIP) interpolation (prevents overshoot past flat plateaus, mating collars, and `Z = 0` bases) and round transverse sections with `round_corners(..., method="smooth", joint=..., k=0.65, $fn=8)` (`joint = 0` on sharp seating edges).
 
 ### 2. Parametric & Customizer-Ready Header
 Group dimensions, tolerances, thermal compensation, and `part_to_render` at the top of every `.scad` file:
@@ -188,10 +190,10 @@ fi
 # or verify `curl -s http://localhost:<port>/api/health | grep -q '"status":"ok"'` before killing that port.
 ```
 
-### 2. When to Fall Back to Native `openscad` CLI
-Use `OPENSCADPATH="$(pwd)/openscad-playground-api/libs" openscad --backend=Manifold ...` when:
-1. Running inside a sandbox where loopback TCP is blocked (`render_previews.sh` and `audit_fdm_project.py` auto-fallback seamlessly), or for quick 1-off syntax checks.
-2. Meshes exceed WASM's 4 GB 32-bit memory ceiling (`$fn > 500` or huge STL scans).
+### 2. Native OpenSCAD `2025+` CLI (`--backend=Manifold`)
+Prefer native OpenSCAD `2025+` CLI (`--backend=Manifold`, auto-detected by `render_previews.sh` and `audit_fdm_project.py`) over the WASM service when:
+1. Evaluating high-poly spline lofts, complex `hull()` chains, or meshes exceeding WASM's 4 GB 32-bit memory ceiling.
+2. Running inside a sandbox where loopback TCP is blocked, or for quick 1-off syntax checks.
 3. Importing local disk assets (`import("scan.stl")`, `surface("map.png")`) without `extraFiles`.
 
 ---
@@ -238,13 +240,13 @@ python3 .agents/skills/openscad-fdm-modeling/scripts/build_bambu_multiplate_3mf.
 | **Hollow Adapter (Ext. Thread @ `Z=0`)** | `"PETG Basic"` / `"ASA"` / `"PAHT-CF"` | `6` | `gyroid` (`25%`) | `inner_only` (`5 mm`) | `--variable-layer-height --adaptive-quality 0.0 --adaptive-smooth-radius 1` |
 | **Cap / Nut / Ring (Int. Thread @ `Z=0`)** | `"PETG Basic"` / `"PLA Silk"` | `4`–`6` | `gyroid` (`20–25%`) | `no_brim` (`0`) or `outer_only` (`4–5 mm`) | `--variable-layer-height` (`r=1`) or fine `0.12–0.16 mm` |
 | **3-Nut `fitment_test` Coupon** | Match main body | `6` | `gyroid` (`25%`) | `no_brim` (`0`) | Match main body |
-| **Flat Sealing Gasket / Tire** | `"TPU 95A"` (**Main Left ONLY**) | `4` | `gyroid` (`25–100%`) | `no_brim` (`0`) | Uniform `--layer-height 0.20` |
-| **Tall / Multi-Plate Assembly** | Match functional/aesthetic spec | `3`–`4` | `gyroid` / `crosshatch` (`15–20%`) | `outer_only` (`5 mm` if any object `Z/min_XY > 1.2`) | `0.16–0.20 mm` (plus VLH on curved/threaded objects) |
+| **Flat Sealing Gasket / Tire** | `"TPU 95A"` (**Main Left ONLY**) | `4` | `gyroid` (`25–100%`, `infill_combination=0`) | `no_brim` (`0`) | Uniform `--layer-height 0.20` |
+| **Curved-Z Solid / Multi-Plate Rigid PLA/PETG** | Match functional/aesthetic spec | `3`–`4` | `crosshatch` (`15–20%`, `infill_combination=1` on `0.2–0.4 mm` nozzles) | `outer_only` (`5 mm` if any object `Z/min_XY > 1.2`) | `--variable-layer-height` (`quality=0.0, r=1`) for any curved/shallow-sloped Z surfaces |
 
-- **Proactive Slicer Rules**: Never use `grid` or `triangles` infill (self-crossing nozzle collisions). Keep `default_filament_profile` on the machine default (`"Bambu PLA Basic @BBL X2D <nozzle> nozzle"`) while setting project filaments via `--filament` / `--filament-color` (zero `"Customized Preset"` popup). On multi-plate master `.3mf` files containing any tall slender object (`Z / min_XY > 1.2`), set global `--brim-type outer_only --brim-width 5` rather than `auto_brim`.
+- **Proactive Slicer Rules**: Never use `grid` or `triangles` infill (self-crossing nozzle collisions). Pair `crosshatch` + `--infill-combination 1` with Variable Layer Height on rigid PLA/PETG (`0.2–0.4 mm` nozzles), but keep `infill_combination = "0"` on `TPU`, high-warp engineering polymers (`PA/PC/ABS/ASA`), thick `0.6–0.8 mm` layers, and pressurized isotropic parts (`gyroid`). For multi-color plates with monochrome Z-spans, pass `--no-sparse-layers auto` (enables `wipe_tower_no_sparse_layers = "1"` globally only when every multi-color plate safely clears the rear Prime Tower, otherwise falls back to `"0"` — see [`references/bambu_multiplate_3mf.md`](references/bambu_multiplate_3mf.md)). Keep `default_filament_profile` on the machine default (`"Bambu PLA Basic @BBL X2D <nozzle> nozzle"`) while setting project filaments via `--filament` / `--filament-color` (zero `"Customized Preset"` popup). On multi-plate master `.3mf` files containing any tall slender object (`Z / min_XY > 1.2`), set global `--brim-type outer_only --brim-width 5` rather than `auto_brim`.
 - **Multi-Plate Projects, Native 3D Assembly View & LEGO PDF Manuals**:
   - For multi-part kits (`>= 2` parts), export each physical piece as an **unshifted raw OpenSCAD `.stl`** (one connected component per `<object>`, `det(R) = +1`), build the multi-plate `.3mf` via `--manifest` with `"assemble_transform"` (`4×4` row-major CAD pose), and verify with `render_3mf_assembly_view.py` -> `preview_bambu_assembly_view.png` (see [`references/bambu_multiplate_3mf.md`](references/bambu_multiplate_3mf.md)).
-  - When step-by-step instructions are needed, generate `<project>_assembly_manual.pdf` via `scripts/build_lego_assembly_manual.py` and inspect every page with `read_file` (see [`references/lego_assembly_manual.md`](references/lego_assembly_manual.md)).
+  - **Visual Assembly Guides (All Multi-Part Prints)**: For any multi-part FDM print requiring assembly (matching the user's chosen format from scoping), inspect [`assets/assembly_manual_style_reference.png`](assets/assembly_manual_style_reference.png) and generate either `<project>_assembly_guide.png` (compact single-sheet PNG card) or `<project>_assembly_manual.pdf` (full multi-page PDF booklet) via `scripts/build_lego_assembly_manual.py`, then inspect every page/panel with `read_file` (see [`references/lego_assembly_manual.md`](references/lego_assembly_manual.md)).
 - **Programmatic Surface Texturing (`stlTexturizer`)**: Protect functional mating faces/threads/`Z=0` via `faceWeights = 1.0` and lock `sharpEdgeCos = Math.cos(1°)` (see [`references/programmatic_stl_texturing.md`](references/programmatic_stl_texturing.md)).
 
 ### Step 6: Automated Audit & Adversarial Subagent Review (`fdm-reviewer`)
@@ -258,7 +260,7 @@ python3 .agents/skills/openscad-fdm-modeling/scripts/build_bambu_multiplate_3mf.
 - **Dummy Snap-Fits, Brittle Z-Layer Hooks & Unloaded `0°` Screw Joints**: Checking `0` collision only at the assembled pose passes loose zero-interference slots and unloaded screw rings! Always enforce mid-throat `vol > 0` + $\varepsilon_Z \le 1.5\text{–}2.0\%$ on Silk/Matte PLA snaps, and use the 4-element clocked screw architecture (`360°` pilot + square radial dog + `OD < d_minor_female` preload crown + click-detent) in [`references/snap_fits_and_clocked_threads.md`](references/snap_fits_and_clocked_threads.md).
 - **Annular Cone `difference()` Knife-Edge Non-Manifolds (`d2 == d_outer`)**: Subtracting `cyl(d1=D_in, d2=D_out)` from `cyl(d=D_out)` creates `4–12` non-manifold edges along the zero-thickness pinch circle. Model chamfered annular grooves as a single convex 2D `polygon(...)` inside `rotate_extrude()`.
 - **Wide Mouth-Chamfer `hull()` Erasing Snap Throats**: Wrapping a wide entrance chamfer `cuboid` and a narrow snap throat `cuboid` inside one `hull()` slices away the snap throat walls; model the narrow throat separately from the shallow mouth bevel.
-- **BOSL2 `cuboid()` `Assertion '(miny <= size.y)' failed`**: Occurs when any dimension `< 2 * rounding` (or `<= 2 * chamfer`) on rounded/chamfered edges (e.g., thin `0.15–0.40 mm` crush ribs). Set thickness `>= 2 * rounding + 0.15 mm` and bury the inner base inside the parent wall.
+- **BOSL2 `cuboid()` & `round_corners()` Assertions**: `cuboid()` asserts when any dimension `< 2 * rounding` (set thin crush-rib thickness `>= 2 * rounding + 0.15 mm` and bury the base inside the parent wall). In `round_corners(..., method="smooth")`, pass `joint` or `cut` — never `radius` (which is restricted to `method="circle"`).
 - **REST API `/api/render` Returning ASCII STL (`solid OpenSCAD_Model`)**: Even with `"binary": true`, `/api/render` with `"format": "stl"` may return ASCII STL text. Any custom Python STL parser must check `raw[:6] == b"solid "` alongside 84-byte binary STL parsing.
 - **Killing Unrelated User Apps on Port `3000`**: Never run `lsof -ti:3000 | xargs kill -9` without confirming `localhost:3000/api/health` is OpenSCAD (`"status":"ok"`). Use `PORT=<free_port>` + `OPENSCAD_API_URL` if port `3000` is occupied.
 - **Bambu Studio `.3mf` Config, Filament Preset, Bed-Key & Multi-Plate Grid Bugs**:

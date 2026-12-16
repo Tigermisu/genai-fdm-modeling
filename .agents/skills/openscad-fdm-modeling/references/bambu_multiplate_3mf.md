@@ -281,3 +281,32 @@ Bambu Studio's **Assembly View** (`open_assembly_view` / `derive_assemble_model`
     <project_name>/<complete_project>.3mf \
     <project_name>/previews/preview_bambu_assembly_view.png
   ```
+
+---
+
+## 9. Prime-Tower Clearance (`No Sparse Layers`), VLH Constraints, X2D Flush Matrix & Headless Slice Validation
+
+### A. Intelligent `"No Sparse Layers"` (`wipe_tower_no_sparse_layers`)
+Enabling `wipe_tower_no_sparse_layers = "1"` skips prime-tower extrusion on monochrome Z-layers, saving print time and purge filament — **but** because the toolhead descends to a shorter compacted tower on later color swaps, Bambu Studio enforces strict gantry/shroud clearance checks across the entire `.3mf`:
+- **Global Scalar Rule**: `wipe_tower_no_sparse_layers` is a single global flag in `project_settings.config`, not per-plate. `--no-sparse-layers auto` enables `"1"` **only** when **every** multi-color plate passes all safety gates (otherwise safely falls back to `"0"`):
+  1. **Real Monochrome Savings**: At least one multi-color plate has `>= 3.0 mm` of monochrome Z-span (below the 2nd filament's start or above its end).
+  2. **Mode Compatibility**: Incompatible with Smooth Timelapse (`timelapse_type = "1"`) and `print_sequence = "by object"`.
+  3. **X2D Toolhead & Gantry-Rod Clearance Envelope**:
+     - `extruder_clearance_max_radius = 60 mm` (radial toolhead shroud halo around the rear-right prime tower at default `wipe_tower_x = 165`, `wipe_tower_y = 210.235`, `prime_tower_width = 35 mm`).
+     - `extruder_clearance_height_to_rod = 32.8 mm` and `extruder_clearance_dist_to_rod = 33 mm` (never place the prime tower in front of taller objects where the X-gantry rod could collide during descent).
+     - `extruder_clearance_height_to_lid = 133 mm` and X2D left-nozzle-only exclusion strip `X < 20.5 mm` (`keep X_min >= 22 mm`).
+     - When a multi-color plate's objects sit inside the rear prime tower's exclusion halo, `build_bambu_multiplate_3mf.py` shifts that plate's items rigidly forward (`-Y`) if they still fit with `>= 16 mm` front bed margin; if the model is too tall or too wide in XY, `--no-sparse-layers auto` falls back cleanly to `"0"`.
+
+### B. Variable Layer Height + Prime Tower Multi-Object Constraint
+Bambu Studio requires **all objects sharing a multi-color prime tower on the same plate to have uniform layer heights**. Single-object multi-color plates (including multi-part `subparts` inside one `<object>`) work cleanly with Variable Layer Height (`Metadata/layer_heights_profile.txt`), whereas multi-color plates with `>= 2` distinct top-level `<object>` items must omit differing per-object VLH profiles (`build_bambu_multiplate_3mf.py` guards this automatically).
+
+### C. X2D Dual-Nozzle Flush Matrix (`2 × N × N`) & Tower Array Sizing
+- On the dual-nozzle Bambu Lab X2D, `flush_volumes_matrix` stores two `N × N` matrices (Standard + High-Flow `nozzle_flush_dataset` modes) — exact length **`2 * N * N`** (`"0"` on diagonals, e.g. `"280"` off-diagonals) — and `flush_volumes_vector` has length **`2 * N`**. Leaving the 2-element `["0", "0"]` template default on an $N \ge 2$ filament project causes Bambu Studio CLI slicing to fail with `"Flush volumes matrix do not match to the correct size!"`.
+- Ensure `wipe_tower_x` and `wipe_tower_y` have at least `max(8, num_plates)` entries.
+
+### D. Headless Bambu Studio CLI Slice Oracle
+`audit_fdm_project.py` automatically runs Bambu Studio's real C++ validator/slicer on every multi-color plate when installed:
+```bash
+/Applications/BambuStudio.app/Contents/MacOS/BambuStudio --slice <plate_id> --outputdir /tmp/slice_check <project.3mf>
+```
+Any non-zero exit code (such as `"No sparse layers"` collision, VLH prime-tower mismatch, or flush-matrix size mismatch) is flagged as a `CRITICAL` audit failure.

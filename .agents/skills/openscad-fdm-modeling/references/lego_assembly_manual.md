@@ -1,19 +1,49 @@
-# LEGO-Creator-Style Visual PDF Assembly Manual (`build_lego_assembly_manual.py`)
+# LEGO-Creator-Style Visual Assembly Guides (`build_lego_assembly_manual.py`)
 
-Use `.agents/skills/openscad-fdm-modeling/scripts/build_lego_assembly_manual.py` to compile any Bambu Studio `.3mf` archive containing 3D `<assemble_item>` poses (`assemble_transform`) plus a declarative `manual_spec.json` into a print-ready `11in × 8.5in` landscape PDF booklet.
+Use `.agents/skills/openscad-fdm-modeling/scripts/build_lego_assembly_manual.py` to compile any Bambu Studio `.3mf` archive containing 3D `<assemble_item>` poses (`assemble_transform`) plus a declarative `manual_spec.json` into either a **full multi-page `11in × 8.5in` landscape PDF booklet** or a **compact single-sheet PNG assembly card**.
+
+> [!IMPORTANT]
+> **Inspect the Style Reference First**: Before authoring `manual_spec.json`, call `read_file` on [`../assets/assembly_manual_style_reference.png`](../assets/assembly_manual_style_reference.png) to calibrate layout rhythm, color hierarchy, dimmed prior-step framing, yellow action pills, and 3D vector arrow clarity.
 
 ---
 
-## 1. End-to-End Command
+## 0. Interactive Scoping & Complexity-Based Recommendation (All Multi-Part FDM Prints)
+
+Apply this visual assembly guide style to **any multi-part FDM print requiring assembly** — enclosures, brackets, threaded adapters with gaskets/nuts, modular organizers, signage kits, and vehicles (skip only for single-piece monolithic prints that require no assembly).
+
+During project scoping (`ask_question`), ask the user which assembly guide format they want, placing the complexity-matched option first with `(Recommended)`:
+
+| Assembly Complexity | Recommended Default (`(Recommended)` first in `ask_question`) | Other Options |
+| :--- | :--- | :--- |
+| **Simple (2–4 parts, 1–2 steps)** — e.g., enclosure + lid, adapter + gasket + nut, 2-piece bracket | **Compact single-sheet PNG assembly card** (`<project>_assembly_guide.png`) | Full multi-page PDF booklet · Skip assembly guide |
+| **Complex (5+ parts, 3+ steps, or multi-plate kit)** — e.g., multi-stage mechanical builds, dovetail kits, vehicles | **Full multi-page LEGO-style PDF booklet** (`<project>_assembly_manual.pdf`) | Compact single-sheet PNG assembly card · Skip assembly guide |
+
+---
+
+## 1. End-to-End Commands & Visual Design Grammar
 
 ```bash
+# Full multi-page PDF booklet (complex / 5+ part assemblies):
 python3 .agents/skills/openscad-fdm-modeling/scripts/build_lego_assembly_manual.py \
   --3mf <project_dir>/<complete_project>.3mf \
   --spec <project_dir>/manual_spec.json \
   --output <project_dir>/<project>_assembly_manual.pdf
+
+# Compact single-sheet PNG assembly card (simple / 2-4 part assemblies; auto-detected from .png):
+python3 .agents/skills/openscad-fdm-modeling/scripts/build_lego_assembly_manual.py \
+  --3mf <project_dir>/<complete_project>.3mf \
+  --spec <project_dir>/manual_spec.json \
+  --output <project_dir>/<project>_assembly_guide.png
 ```
 
-After generating the PDF, **always** call `read_file` on `<project>_assembly_manual.pdf` to visually audit every page for occluded vector arrows, clipped callouts, page-count hygiene, and right-hand screw-thread chirality.
+### Canonical Visual Design Grammar
+- **Palette & Cards**: Dark charcoal cover/header with top filament color-stripe bar (`stripe_colors` matching the `.3mf` filaments), red corner set badge (`X2D BUILD`), soft sky-blue step/BOM canvas, rounded white part & step cards, warm-cream tips/`N×` callout panels, and bold yellow action pills (`CLICK ×2`, `PUSH SNAP`, `TWIST LOCK`, `SEAT GASKET`, `PRESS INSERT`, `SLIDE FIT`).
+- **Page Rhythm (Full PDF)**: `Page 1` Dark Hero Cover (2×2 KPI `stats` + hero 3D render + warm-cream `cover_feature` exploded card) → `Page 2` Visual BOM & Plate Color Guide (3D thumbnails + color swatches + calibration/hardware `tips` bar) → `Pages 3..N-1` Split 2-step spreads (`layout: "split"`) → `Final Page` Full-width finale (`layout: "full"`) with a top-right warm-cream `N×` `callouts` box whenever a repeating sub-assembly installs multiple times.
+- **Single-Sheet PNG Card**: Combines a compact dark header strip (color bar, badge, title, stats), 1 full-width or 2 split step panels (`pages[0]` or top-level `steps`), and a warm-cream bottom tips/hardware bar onto a single `2112 × 1632 px` (`11in × 8.5in` @ 2×) PNG.
+- **Progressive Build Clarity**: Always set `"dim": true` on previously installed parts so newly added parts stand out at full saturation; project 3D vector arrows (`dashed_guide: true`) or helical twist arcs along exact insertion/rotation axes.
+- **Non-Toy Mechanical Adaptation**: List non-printed hardware (heat-set inserts, M3 bolts, bearings, O-rings, gaskets) in the `tips` bar, use helical arrows for threaded collars/nuts, and sequence **inner/recessed hardware & seals first → outer housings/fascia second → final covers/fasteners/wheels last**.
+
+After generating the PDF or PNG, **always** call `read_file` on the output to visually audit every page/panel for occluded vector arrows, clipped callouts, typography, and right-hand screw-thread chirality.
 
 ---
 
@@ -98,3 +128,4 @@ After generating the PDF, **always** call `read_file` on `<project>_assembly_man
 1. **Avoid Bilateral 2D Arrow Occlusion**: Because SVG arrows render above the 3D raster image, never place a far-side bilateral arrow if the main body hides that socket from a top-down isometric camera. Tilt the camera (e.g., low-belly `eye[2] > 0` for landing gear / underside mounts) so both left and right sockets are unobstructed.
 2. **Verify Screw Thread Chirality**: For right-hand threads, turning a part clockwise while pushing along $+\hat{u}$ sweeps $+\hat{z}$ toward $+(\hat{u} \times \hat{z})$ (`start_deg -> end_deg` matching right-hand rule).
 3. **Boost Dark Matte Parts Slightly**: Pure `#151515` parts lose internal crease ink lines (`#12161F`); lifting minimum shader albedo to `~0.16` preserves crisp internal detail on black tires, visors, and turbofans.
+4. **Ergonomic Assembly-Order & Swept-Path Verification**: Sequence recessed or enclosed inner trim **before** overhanging outer fascia/shrouds so fingers have unobstructed insertion access, and run a swept-path boolean check (`0.000 mm³` interference along the insertion vector) against already-installed parts. Inspect BOM cards for clean line wrapping without missing hyphen glyphs.

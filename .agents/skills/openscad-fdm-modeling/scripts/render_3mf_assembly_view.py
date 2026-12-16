@@ -186,17 +186,29 @@ def main():
         r3d = ET.fromstring(z.read("3D/3dmodel.model"))
         ms = ET.fromstring(z.read("Metadata/model_settings.config"))
 
-        obj_to_comp = {}
+        obj_to_comps = {}
         for obj_el in r3d.findall(".//m:resources/m:object", ns):
-            comp = obj_el.find(".//m:component", ns)
-            if comp is not None:
-                obj_to_comp[obj_el.attrib["id"]] = comp.attrib[p_path_key].lstrip("/")
+            comps = obj_el.findall(".//m:component", ns)
+            if comps:
+                obj_to_comps[obj_el.attrib["id"]] = [
+                    (c.attrib.get("objectid", ""), c.attrib[p_path_key].lstrip("/"))
+                    for c in comps
+                    if p_path_key in c.attrib
+                ]
 
         obj_extruder = {}
+        part_extruder = {}
         for obj_el in ms.findall("./object"):
             oid = obj_el.attrib["id"]
             ext_el = obj_el.find("./metadata[@key='extruder']")
-            obj_extruder[oid] = int(ext_el.attrib["value"]) if ext_el is not None else 1
+            default_ext = int(ext_el.attrib["value"]) if ext_el is not None else 1
+            obj_extruder[oid] = default_ext
+            for p_idx, p_el in enumerate(obj_el.findall("./part")):
+                pid = p_el.attrib.get("id", str(p_idx + 1))
+                p_ext_el = p_el.find("./metadata[@key='extruder']")
+                p_ext = int(p_ext_el.attrib["value"]) if p_ext_el is not None else default_ext
+                part_extruder[(oid, pid)] = p_ext
+                part_extruder[(oid, f"idx_{p_idx}")] = p_ext
 
         all_tris = []
         g_min = [1e9, 1e9, 1e9]
@@ -206,42 +218,60 @@ def main():
             if "instance_id" not in ai.attrib:
                 continue
             oid = ai.attrib["object_id"]
-            if oid not in obj_to_comp:
+            if oid not in obj_to_comps:
                 continue
             vals = [float(x) for x in ai.attrib["transform"].split()]
             r00, r10, r20, r01, r11, r21, r02, r12, r22, tx, ty, tz = vals
 
-            c_xml = ET.fromstring(z.read(obj_to_comp[oid]))
-            f_verts = [
-                (float(v.attrib["x"]), float(v.attrib["y"]), float(v.attrib["z"]))
-                for v in c_xml.findall(".//m:vertex", ns)
-            ]
-            xs = [p[0] for p in f_verts]
-            ys = [p[1] for p in f_verts]
-            zs = [p[2] for p in f_verts]
-            cx_m = 0.5 * (min(xs) + max(xs))
-            cy_m = 0.5 * (min(ys) + max(ys))
-            cz_m = 0.5 * (min(zs) + max(zs))
+            comp_meshes = []
+            u_xs, u_ys, u_zs = [], [], []
+            for c_pos, (c_oid, c_path) in enumerate(obj_to_comps[oid]):
+                c_xml = ET.fromstring(z.read(c_path))
+                f_verts = [
+                    (float(v.attrib["x"]), float(v.attrib["y"]), float(v.attrib["z"]))
+                    for v in c_xml.findall(".//m:vertex", ns)
+                ]
+                f_tris = [
+                    (int(t_el.attrib["v1"]), int(t_el.attrib["v2"]), int(t_el.attrib["v3"]))
+                    for t_el in c_xml.findall(".//m:triangle", ns)
+                ]
+                if not f_verts:
+                    continue
+                u_xs.extend(p[0] for p in f_verts)
+                u_ys.extend(p[1] for p in f_verts)
+                u_zs.extend(p[2] for p in f_verts)
+                ext_num = (
+                    part_extruder.get((oid, c_oid))
+                    or part_extruder.get((oid, f"idx_{c_pos}"))
+                    or obj_extruder.get(oid, 1)
+                )
+                comp_meshes.append((f_verts, f_tris, ext_num))
 
-            t_verts = []
-            for vx, vy, vz in f_verts:
-                mx, my, mz = vx - cx_m, vy - cy_m, vz - cz_m
-                ax = r00 * mx + r01 * my + r02 * mz + tx
-                ay = r10 * mx + r11 * my + r12 * mz + ty
-                az = r20 * mx + r21 * my + r22 * mz + tz
-                t_verts.append((ax, ay, az))
-                if ax < g_min[0]: g_min[0] = ax
-                if ax > g_max[0]: g_max[0] = ax
-                if ay < g_min[1]: g_min[1] = ay
-                if ay > g_max[1]: g_max[1] = ay
-                if az < g_min[2]: g_min[2] = az
-                if az > g_max[2]: g_max[2] = az
+            if not comp_meshes:
+                continue
+            cx_m = 0.5 * (min(u_xs) + max(u_xs))
+            cy_m = 0.5 * (min(u_ys) + max(u_ys))
+            cz_m = 0.5 * (min(u_zs) + max(u_zs))
 
-            ext_idx = max(0, min(len(fil_colors) - 1, obj_extruder.get(oid, 1) - 1))
-            col = fil_colors[ext_idx]
-            for t_el in c_xml.findall(".//m:triangle", ns):
-                i0, i1, i2 = int(t_el.attrib["v1"]), int(t_el.attrib["v2"]), int(t_el.attrib["v3"])
-                all_tris.append((t_verts[i0], t_verts[i1], t_verts[i2], col))
+            for f_verts, f_tris, ext_num in comp_meshes:
+                t_verts = []
+                for vx, vy, vz in f_verts:
+                    mx, my, mz = vx - cx_m, vy - cy_m, vz - cz_m
+                    ax = r00 * mx + r01 * my + r02 * mz + tx
+                    ay = r10 * mx + r11 * my + r12 * mz + ty
+                    az = r20 * mx + r21 * my + r22 * mz + tz
+                    t_verts.append((ax, ay, az))
+                    if ax < g_min[0]: g_min[0] = ax
+                    if ax > g_max[0]: g_max[0] = ax
+                    if ay < g_min[1]: g_min[1] = ay
+                    if ay > g_max[1]: g_max[1] = ay
+                    if az < g_min[2]: g_min[2] = az
+                    if az > g_max[2]: g_max[2] = az
+
+                ext_idx = max(0, min(len(fil_colors) - 1, ext_num - 1))
+                col = fil_colors[ext_idx]
+                for i0, i1, i2 in f_tris:
+                    all_tris.append((t_verts[i0], t_verts[i1], t_verts[i2], col))
 
     center = (0.5 * (g_min[0] + g_max[0]), 0.5 * (g_min[1] + g_max[1]), 0.5 * (g_min[2] + g_max[2]))
     w, h = 640, 460

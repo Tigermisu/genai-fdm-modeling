@@ -55,23 +55,35 @@ def load_3mf_assembly_parts(path_3mf):
         r3d = ET.fromstring(z.read("3D/3dmodel.model"))
         ms = ET.fromstring(z.read("Metadata/model_settings.config"))
 
-        obj_to_comp = {}
+        obj_to_comps = {}
         for obj_el in r3d.findall(".//m:resources/m:object", ns):
-            comp = obj_el.find(".//m:component", ns)
-            if comp is not None:
-                obj_to_comp[obj_el.attrib["id"]] = comp.attrib[p_path_key].lstrip("/")
+            comps = obj_el.findall(".//m:component", ns)
+            if comps:
+                obj_to_comps[obj_el.attrib["id"]] = [
+                    (c.attrib.get("objectid", ""), c.attrib[p_path_key].lstrip("/"))
+                    for c in comps
+                    if p_path_key in c.attrib
+                ]
 
         obj_meta = {}
+        part_extruder = {}
         for obj_el in ms.findall("./object"):
             oid = obj_el.attrib["id"]
             nm_el = obj_el.find("./metadata[@key='name']")
             ext_el = obj_el.find("./metadata[@key='extruder']")
+            default_ext = int(ext_el.attrib["value"]) if ext_el is not None else 1
             obj_meta[oid] = {
                 "name": nm_el.attrib["value"] if nm_el is not None else f"Part {oid}",
-                "extruder": int(ext_el.attrib["value"]) if ext_el is not None else 1,
+                "extruder": default_ext,
             }
+            for p_idx, p_el in enumerate(obj_el.findall("./part")):
+                pid = p_el.attrib.get("id", str(p_idx + 1))
+                p_ext_el = p_el.find("./metadata[@key='extruder']")
+                p_ext = int(p_ext_el.attrib["value"]) if p_ext_el is not None else default_ext
+                part_extruder[(oid, pid)] = p_ext
+                part_extruder[(oid, f"idx_{p_idx}")] = p_ext
 
-        mesh_cache = {}
+        raw_comp_cache = {}
         parts = []
         cos_crease = math.cos(math.radians(32.0))
         pack_6f = struct.Struct("<6f").pack
@@ -80,84 +92,97 @@ def load_3mf_assembly_parts(path_3mf):
             if "instance_id" not in ai.attrib:
                 continue
             oid = ai.attrib["object_id"]
-            if oid not in obj_to_comp:
+            if oid not in obj_to_comps:
                 continue
-            comp_path = obj_to_comp[oid]
-            if comp_path not in mesh_cache:
-                c_xml = ET.fromstring(z.read(comp_path))
-                f_verts = [
-                    (float(v.attrib["x"]), float(v.attrib["y"]), float(v.attrib["z"]))
-                    for v in c_xml.findall(".//m:vertex", ns)
-                ]
-                f_tris = [
-                    (int(t.attrib["v1"]), int(t.attrib["v2"]), int(t.attrib["v3"]))
-                    for t in c_xml.findall(".//m:triangle", ns)
-                ]
-                xs = [p[0] for p in f_verts]
-                ys = [p[1] for p in f_verts]
-                zs = [p[2] for p in f_verts]
-                cx = 0.5 * (min(xs) + max(xs))
-                cy = 0.5 * (min(ys) + max(ys))
-                cz = 0.5 * (min(zs) + max(zs))
-                centered_v = [(vx - cx, vy - cy, vz - cz) for vx, vy, vz in f_verts]
-                mesh_cache[comp_path] = (centered_v, f_tris)
 
-            centered_v, f_tris = mesh_cache[comp_path]
+            comp_list = []
+            u_xs, u_ys, u_zs = [], [], []
+            for c_pos, (c_oid, comp_path) in enumerate(obj_to_comps[oid]):
+                if comp_path not in raw_comp_cache:
+                    c_xml = ET.fromstring(z.read(comp_path))
+                    f_verts = [
+                        (float(v.attrib["x"]), float(v.attrib["y"]), float(v.attrib["z"]))
+                        for v in c_xml.findall(".//m:vertex", ns)
+                    ]
+                    f_tris = [
+                        (int(t.attrib["v1"]), int(t.attrib["v2"]), int(t.attrib["v3"]))
+                        for t in c_xml.findall(".//m:triangle", ns)
+                    ]
+                    raw_comp_cache[comp_path] = (f_verts, f_tris)
+                f_verts, f_tris = raw_comp_cache[comp_path]
+                if not f_verts:
+                    continue
+                u_xs.extend(p[0] for p in f_verts)
+                u_ys.extend(p[1] for p in f_verts)
+                u_zs.extend(p[2] for p in f_verts)
+                ext_slot = (
+                    part_extruder.get((oid, c_oid))
+                    or part_extruder.get((oid, f"idx_{c_pos}"))
+                    or obj_meta[oid]["extruder"]
+                )
+                comp_list.append((f_verts, f_tris, ext_slot))
+
+            if not comp_list:
+                continue
+            cx = 0.5 * (min(u_xs) + max(u_xs))
+            cy = 0.5 * (min(u_ys) + max(u_ys))
+            cz = 0.5 * (min(u_zs) + max(u_zs))
+
             vals = [float(x) for x in ai.attrib["transform"].split()]
             r00, r10, r20, r01, r11, r21, r02, r12, r22, tx, ty, tz = vals
 
-            asm_v = [
-                (
-                    r00 * mx + r01 * my + r02 * mz + tx,
-                    r10 * mx + r11 * my + r12 * mz + ty,
-                    r20 * mx + r21 * my + r22 * mz + tz,
-                )
-                for mx, my, mz in centered_v
-            ]
+            for f_verts, f_tris, ext_slot in comp_list:
+                asm_v = [
+                    (
+                        r00 * (vx - cx) + r01 * (vy - cy) + r02 * (vz - cz) + tx,
+                        r10 * (vx - cx) + r11 * (vy - cy) + r12 * (vz - cz) + ty,
+                        r20 * (vx - cx) + r21 * (vy - cy) + r22 * (vz - cz) + tz,
+                    )
+                    for vx, vy, vz in f_verts
+                ]
 
-            face_normals = []
-            vert_faces = [[] for _ in range(len(asm_v))]
-            for fi, (i0, i1, i2) in enumerate(f_tris):
-                p0, p1, p2 = asm_v[i0], asm_v[i1], asm_v[i2]
-                ux, uy, uz = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
-                vx, vy, vz = p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]
-                nx = uy * vz - uz * vy
-                ny = uz * vx - ux * vz
-                nz = ux * vy - uy * vx
-                ln = math.sqrt(nx * nx + ny * ny + nz * nz)
-                fn = (nx / ln, ny / ln, nz / ln) if ln > 1e-12 else (0.0, 0.0, 1.0)
-                face_normals.append(fn)
-                vert_faces[i0].append(fi)
-                vert_faces[i1].append(fi)
-                vert_faces[i2].append(fi)
+                face_normals = []
+                vert_faces = [[] for _ in range(len(asm_v))]
+                for fi, (i0, i1, i2) in enumerate(f_tris):
+                    p0, p1, p2 = asm_v[i0], asm_v[i1], asm_v[i2]
+                    ux, uy, uz = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
+                    vx_e, vy_e, vz_e = p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]
+                    nx = uy * vz_e - uz * vy_e
+                    ny = uz * vx_e - ux * vz_e
+                    nz = ux * vy_e - uy * vx_e
+                    ln = math.sqrt(nx * nx + ny * ny + nz * nz)
+                    fn = (nx / ln, ny / ln, nz / ln) if ln > 1e-12 else (0.0, 0.0, 1.0)
+                    face_normals.append(fn)
+                    vert_faces[i0].append(fi)
+                    vert_faces[i1].append(fi)
+                    vert_faces[i2].append(fi)
 
-            buf = bytearray()
-            for fi, (i0, i1, i2) in enumerate(f_tris):
-                fn = face_normals[fi]
-                for vi in (i0, i1, i2):
-                    sx_n, sy_n, sz_n = 0.0, 0.0, 0.0
-                    for ofi in vert_faces[vi]:
-                        ofn = face_normals[ofi]
-                        if fn[0] * ofn[0] + fn[1] * ofn[1] + fn[2] * ofn[2] >= cos_crease:
-                            sx_n += ofn[0]
-                            sy_n += ofn[1]
-                            sz_n += ofn[2]
-                    nlen = math.sqrt(sx_n * sx_n + sy_n * sy_n + sz_n * sz_n) or 1.0
-                    px, py, pz = asm_v[vi]
-                    buf.extend(pack_6f(px, py, pz, sx_n / nlen, sy_n / nlen, sz_n / nlen))
+                buf = bytearray()
+                for fi, (i0, i1, i2) in enumerate(f_tris):
+                    fn = face_normals[fi]
+                    for vi in (i0, i1, i2):
+                        sx_n, sy_n, sz_n = 0.0, 0.0, 0.0
+                        for ofi in vert_faces[vi]:
+                            ofn = face_normals[ofi]
+                            if fn[0] * ofn[0] + fn[1] * ofn[1] + fn[2] * ofn[2] >= cos_crease:
+                                sx_n += ofn[0]
+                                sy_n += ofn[1]
+                                sz_n += ofn[2]
+                        nlen = math.sqrt(sx_n * sx_n + sy_n * sy_n + sz_n * sz_n) or 1.0
+                        px, py, pz = asm_v[vi]
+                        buf.extend(pack_6f(px, py, pz, sx_n / nlen, sy_n / nlen, sz_n / nlen))
 
-            axs = [p[0] for p in asm_v]
-            ays = [p[1] for p in asm_v]
-            azs = [p[2] for p in asm_v]
-            ext_slot = obj_meta[oid]["extruder"]
-            color_hex = fil_colors[max(0, min(len(fil_colors) - 1, ext_slot - 1))][:7]
+                axs = [p[0] for p in asm_v]
+                ays = [p[1] for p in asm_v]
+                azs = [p[2] for p in asm_v]
+                color_hex = fil_colors[max(0, min(len(fil_colors) - 1, ext_slot - 1))][:7]
 
-            parts.append({
-                "oid": oid,
-                "name": obj_meta[oid]["name"],
-                "extruder": ext_slot,
-                "color": color_hex,
-                "bbox": [min(axs), max(axs), min(ays), max(ays), min(azs), max(azs)],
+                parts.append({
+                    "oid": oid,
+                    "name": obj_meta[oid]["name"],
+                    "extruder": ext_slot,
+                    "color": color_hex,
+                    "bbox": [min(axs), max(axs), min(ays), max(ays), min(azs), max(azs)],
                 "b64_pos_nrm": base64.b64encode(bytes(buf)).decode("ascii"),
             })
 
@@ -275,6 +300,37 @@ HTML_SHELL = r"""<!DOCTYPE html>
     letter-spacing: 0.04em; box-shadow: 0 6px 14px rgba(0,0,0,0.18); text-transform: uppercase;
   }
   .action-badge.red { background: #e3000b; color: #ffffff; border-color: #ffffff; }
+  /* Single-Sheet PNG Assembly Card Mode */
+  .sheet-header {
+    position: absolute; top: 0; left: 0; right: 0; height: 92px;
+    background: linear-gradient(142deg, #1b2228 0%, #27323b 58%, #3c3336 100%); color: #ffffff;
+    display: flex; align-items: center; justify-content: space-between; padding: 14px 28px 6px 28px;
+    box-shadow: 0 6px 16px rgba(16, 30, 42, 0.22); z-index: 20;
+  }
+  .sheet-header .cover-stripe-bar { height: 10px; }
+  .sheet-header-left { display: flex; align-items: center; gap: 16px; min-width: 0; }
+  .sheet-badge {
+    background: #e3000b; color: #ffffff; border: 2.5px solid #ffffff; border-radius: 10px;
+    padding: 6px 12px; font-weight: 900; letter-spacing: 0.04em; text-transform: uppercase;
+    font-size: 13px; line-height: 1.05; flex-shrink: 0; box-shadow: 0 4px 10px rgba(0,0,0,0.28);
+  }
+  .sheet-badge span { display: block; font-size: 9px; font-weight: 800; color: #ffd800; margin-top: 2px; letter-spacing: 0.08em; }
+  .sheet-title-wrap { min-width: 0; }
+  .sheet-title { font-size: 24px; font-weight: 900; letter-spacing: -0.02em; margin: 0; line-height: 1.08; color: #ffffff; }
+  .sheet-subtitle { font-size: 11.5px; font-weight: 600; color: #d6e2ea; margin-top: 2px; }
+  .sheet-stats { display: flex; gap: 8px; flex-shrink: 0; }
+  .sheet-stat { background: rgba(255,255,255,0.11); border: 1.5px solid rgba(255,255,255,0.24); border-radius: 10px; padding: 5px 10px; text-align: center; min-width: 68px; }
+  .sheet-stat .num { font-size: 15px; font-weight: 900; color: #ffffff; line-height: 1.05; }
+  .sheet-stat .lbl { font-size: 8.5px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: #c5d1d9; margin-top: 2px; }
+  .sheet-body { position: absolute; top: 92px; left: 0; right: 0; bottom: 84px; }
+  .sheet-body .split-2col, .sheet-body .full-step { inset: 0; }
+  .sheet-tips-bar {
+    position: absolute; left: 26px; right: 26px; bottom: 38px; background: #f7efe1;
+    border: 2px solid #d5c2a3; border-radius: 11px; padding: 7px 14px;
+    display: flex; justify-content: space-between; align-items: center; gap: 14px;
+    font-size: 10.5px; font-weight: 700; color: #2c261e; z-index: 15;
+  }
+  .sheet-tips-bar strong { color: #b52b1d; text-transform: uppercase; letter-spacing: 0.04em; }
 </style>
 </head>
 <body>
@@ -293,7 +349,10 @@ for (const p of PARTS_DATA) {
   p.vertCount = p.vboData.length / 6;
   const h = p.color.replace("#", "");
   p.rgb = [parseInt(h.slice(0,2),16)/255, parseInt(h.slice(2,4),16)/255, parseInt(h.slice(4,6),16)/255];
-  PARTS_BY_NAME[p.name] = p;
+  if (!PARTS_BY_NAME[p.name]) PARTS_BY_NAME[p.name] = p;
+  if (!window.PARTS_GROUP_BY_NAME) window.PARTS_GROUP_BY_NAME = {};
+  if (!window.PARTS_GROUP_BY_NAME[p.name]) window.PARTS_GROUP_BY_NAME[p.name] = [];
+  window.PARTS_GROUP_BY_NAME[p.name].push(p);
 }
 
 const glCanvas = document.createElement("canvas");
@@ -626,7 +685,8 @@ function renderSvgOverlays(svgEl, wPx, hPx, projectPt, arrows, arcs) {
 }
 
 function makeThumb(partName, eyeDir, upVec, w=240, h=195) {
-  return renderScene([{ part: PARTS_BY_NAME[partName], offset: [0,0,0] }], eyeDir || [-0.62, 0.65, -0.48], upVec || [0,0,1], w, h, 1.18, 1.35).dataUrl;
+  const grp = (window.PARTS_GROUP_BY_NAME && window.PARTS_GROUP_BY_NAME[partName]) || [PARTS_BY_NAME[partName]];
+  return renderScene(grp.map(sp => ({ part: sp, offset: [0,0,0] })), eyeDir || [-0.62, 0.65, -0.48], upVec || [0,0,1], w, h, 1.18, 1.35).dataUrl;
 }
 
 function resolveSceneItems(sceneSpec) {
@@ -635,68 +695,43 @@ function resolveSceneItems(sceneSpec) {
     const dims = new Set(sceneSpec.dim_parts || []);
     return PARTS_DATA.map(p => ({ part: p, offset: offs[p.name] || [0,0,0], dim: dims.has(p.name) }));
   }
-  return (sceneSpec.items || []).map(it => ({
-    part: PARTS_BY_NAME[it.part],
-    offset: it.offset || [0,0,0],
-    dim: Boolean(it.dim),
-  }));
+  const out = [];
+  for (const it of (sceneSpec.items || [])) {
+    const grp = (window.PARTS_GROUP_BY_NAME && window.PARTS_GROUP_BY_NAME[it.part]) || (PARTS_BY_NAME[it.part] ? [PARTS_BY_NAME[it.part]] : []);
+    for (const sp of grp) {
+      out.push({
+        part: sp,
+        offset: it.offset || [0,0,0],
+        dim: Boolean(it.dim),
+      });
+    }
+  }
+  return out;
 }
 
 // Build DOM pages from SPEC
 const root = document.getElementById("booklet-root");
-const totalPages = 2 + (SPEC.pages || []).length;
+const isSingleSheet = Boolean(SPEC.single_sheet || SPEC._output_format === "png");
 const stripes = SPEC.stripe_colors || DEFAULT_COLORS;
-const statsHtml = (SPEC.stats || []).map(s => `<div class="stat-pill"><div class="num">${s.num}</div><div class="lbl">${s.label}</div></div>`).join("");
-
-let pagesHtml = `
-<div class="page page-cover">
-  <div class="cover-stripe-bar">${stripes.map(c => `<div style="background:${c}"></div>`).join("")}</div>
-  <div class="lego-badge">${SPEC.badge_top || "X2D BUILD"}<span>${SPEC.badge_sub || "MANUAL"}</span></div>
-  <div class="cover-title-block">
-    <div class="cover-kicker">${SPEC.kicker || ""}</div>
-    <h1 class="cover-title">${SPEC.title || "Assembly Manual"}</h1>
-    <div class="cover-subtitle">${SPEC.subtitle || ""}</div>
-  </div>
-  <div class="cover-hero-wrap"><img id="img-cover-hero" alt="Cover Hero"></div>
-  <div class="cover-stats-row">${statsHtml}</div>
-  <div class="cover-feature-card">
-    <h3>${(SPEC.cover_feature && SPEC.cover_feature.heading) || "Feature"}</h3>
-    <img id="img-cover-feature" alt="Feature">
-    <p>${(SPEC.cover_feature && SPEC.cover_feature.text) || ""}</p>
-  </div>
-  <div class="page-footer"><span>${SPEC.footer_left || ""}</span><span class="page-num-badge">1 / ${totalPages}</span></div>
-</div>
-
-<div class="page">
-  <div class="bom-header">
-    <div><h2>${(SPEC.bom && SPEC.bom.heading) || "Parts Inventory &amp; Color Plates"}</h2><p>${(SPEC.bom && SPEC.bom.subtitle) || ""}</p></div>
-    <div style="font-size:13px;font-weight:900;color:#14212b;background:#ffffff;border:2.5px solid #7cb0cf;padding:6px 14px;border-radius:10px;">${(SPEC.bom && SPEC.bom.summary_badge) || ""}</div>
-  </div>
-  <div class="bom-grid" id="bom-grid"></div>
-  <div class="print-tips-bar">${((SPEC.bom && SPEC.bom.tips) || []).map(t => `<div>${t}</div>`).join("")}</div>
-  <div class="page-footer"><span>${(SPEC.bom && SPEC.bom.footer) || "BILL OF MATERIALS"}</span><span class="page-num-badge">2 / ${totalPages}</span></div>
-</div>
-`;
-
 const pendingViewports = [];
 const pendingPartsBoxes = [];
 
-(SPEC.pages || []).forEach((pg, pgIdx) => {
-  const pageNo = pgIdx + 3;
+function buildStepPageInner(pg, pageNo) {
   if (pg.layout === "split") {
     const colsHtml = (pg.steps || []).map((st, sIdx) => {
       const uid = `p${pageNo}_s${sIdx}`;
       pendingPartsBoxes.push({ id: `pbox_${uid}`, entries: st.parts_box || [] });
       pendingViewports.push({ id: `vp_${uid}`, spec: st.scene });
-      const badgeHtml = st.badge ? `<div class="action-badge ${st.badge.variant || ''}" style="${st.badge.style || 'right:26px;top:128px;'}">${st.badge.text}</div>` : "";
+      const badgeHtml = st.badge ? `<div class="action-badge ${st.badge.variant || ''}" style="${st.badge.style || 'right:26px;top:30px;'}">${st.badge.text}</div>` : "";
+      const vpStyle = st.viewport_style || (isSingleSheet ? 'left:10px;right:10px;top:98px;bottom:76px;' : 'left:10px;right:10px;top:114px;bottom:84px;');
       return `<div class="split-col">
         <div class="step-header-cluster"><div class="step-num">${st.num}</div><div class="parts-box" id="pbox_${uid}"></div></div>
         ${badgeHtml}
-        <div class="scene-viewport" id="vp_${uid}" style="${st.viewport_style || 'left:10px;right:10px;top:114px;bottom:84px;'}"><img class="scene-img"><svg class="arrow-layer"></svg></div>
+        <div class="scene-viewport" id="vp_${uid}" style="${vpStyle}"><img class="scene-img"><svg class="arrow-layer"></svg></div>
         <div class="step-caption-pill"><div class="cap-title">${st.title}</div><div class="cap-desc">${st.desc}</div></div>
       </div>`;
     }).join("");
-    pagesHtml += `<div class="page"><div class="split-2col">${colsHtml}</div><div class="page-footer"><span>${pg.footer || ""}</span><span class="page-num-badge">${pageNo} / ${totalPages}</span></div></div>`;
+    return `<div class="split-2col">${colsHtml}</div>`;
   } else {
     const st = (pg.steps || [])[0];
     const uid = `p${pageNo}_full`;
@@ -708,7 +743,7 @@ const pendingPartsBoxes = [];
       ? ""
       : `<div style="font-size:13px;font-weight:900;color:#14212b;text-transform:uppercase;letter-spacing:0.04em;padding:2px 6px;">${st.header_banner || st.title}</div>`;
     const badgesHtml = (st.badges || (st.badge ? [st.badge] : [])).map(b =>
-      `<div class="action-badge ${b.variant || ''}" style="${b.style || 'right:38px;top:34px;'}">${b.text}</div>`
+      `<div class="action-badge ${b.variant || ''}" style="${b.style || 'right:38px;top:30px;'}">${b.text}</div>`
     ).join("");
     const calloutsHtml = (st.callouts || []).map((co, cIdx) => {
       const cid = `vp_${uid}_co${cIdx}`;
@@ -721,47 +756,113 @@ const pendingPartsBoxes = [];
         ${foot}
       </div>`;
     }).join("");
-    pagesHtml += `<div class="page"><div class="full-step">
+    const vpStyle = st.viewport_style || (isSingleSheet ? 'left:28px;right:28px;top:98px;bottom:76px;' : 'left:28px;right:28px;top:106px;bottom:78px;');
+    return `<div class="full-step">
       <div class="step-header-cluster"><div class="step-num">${st.num}</div><div class="parts-box" id="pbox_${uid}">${pboxInner}</div></div>
       ${badgesHtml}
       ${calloutsHtml}
-      <div class="scene-viewport" id="vp_${uid}" style="${st.viewport_style || 'left:28px;right:28px;top:106px;bottom:78px;'}"><img class="scene-img"><svg class="arrow-layer"></svg></div>
+      <div class="scene-viewport" id="vp_${uid}" style="${vpStyle}"><img class="scene-img"><svg class="arrow-layer"></svg></div>
       <div class="step-caption-pill" style="${st.caption_style || 'max-width:620px;'}"><div class="cap-title">${st.title}</div><div class="cap-desc">${st.desc}</div></div>
-    </div><div class="page-footer"><span>${pg.footer || ""}</span><span class="page-num-badge">${pageNo} / ${totalPages}</span></div></div>`;
+    </div>`;
   }
-});
+}
+
+let pagesHtml = "";
+if (isSingleSheet) {
+  const pg0 = (SPEC.pages && SPEC.pages[0]) || { layout: (SPEC.steps && SPEC.steps.length > 1) ? "split" : "full", steps: SPEC.steps || [] };
+  const sStatsHtml = (SPEC.stats || []).slice(0, 4).map(s => `<div class="sheet-stat"><div class="num">${s.num}</div><div class="lbl">${s.label}</div></div>`).join("");
+  const tipsArr = SPEC.tips || (SPEC.bom && SPEC.bom.tips) || [];
+  const tipsHtml = tipsArr.length ? `<div class="sheet-tips-bar">${tipsArr.map(t => `<div>${t}</div>`).join("")}</div>` : "";
+  const bodyBottom = tipsArr.length ? "84px" : "42px";
+  pagesHtml = `
+  <div class="page">
+    <div class="sheet-header">
+      <div class="cover-stripe-bar">${stripes.map(c => `<div style="background:${c}"></div>`).join("")}</div>
+      <div class="sheet-header-left">
+        <div class="sheet-badge">${SPEC.badge_top || "X2D BUILD"}<span>${SPEC.badge_sub || "GUIDE"}</span></div>
+        <div class="sheet-title-wrap">
+          <h1 class="sheet-title">${SPEC.title || "Assembly Guide"}</h1>
+          <div class="sheet-subtitle">${SPEC.subtitle || ""}</div>
+        </div>
+      </div>
+      <div class="sheet-stats">${sStatsHtml}</div>
+    </div>
+    <div class="sheet-body" style="bottom:${bodyBottom};">${buildStepPageInner(pg0, 1)}</div>
+    ${tipsHtml}
+    <div class="page-footer"><span>${SPEC.footer_left || pg0.footer || ""}</span><span class="page-num-badge">1 / 1</span></div>
+  </div>`;
+} else {
+  const totalPages = 2 + (SPEC.pages || []).length;
+  const statsHtml = (SPEC.stats || []).map(s => `<div class="stat-pill"><div class="num">${s.num}</div><div class="lbl">${s.label}</div></div>`).join("");
+
+  pagesHtml = `
+  <div class="page page-cover">
+    <div class="cover-stripe-bar">${stripes.map(c => `<div style="background:${c}"></div>`).join("")}</div>
+    <div class="lego-badge">${SPEC.badge_top || "X2D BUILD"}<span>${SPEC.badge_sub || "MANUAL"}</span></div>
+    <div class="cover-title-block">
+      <div class="cover-kicker">${SPEC.kicker || ""}</div>
+      <h1 class="cover-title">${SPEC.title || "Assembly Manual"}</h1>
+      <div class="cover-subtitle">${SPEC.subtitle || ""}</div>
+    </div>
+    <div class="cover-hero-wrap"><img id="img-cover-hero" alt="Cover Hero"></div>
+    <div class="cover-stats-row">${statsHtml}</div>
+    <div class="cover-feature-card">
+      <h3>${(SPEC.cover_feature && SPEC.cover_feature.heading) || "Feature"}</h3>
+      <img id="img-cover-feature" alt="Feature">
+      <p>${(SPEC.cover_feature && SPEC.cover_feature.text) || ""}</p>
+    </div>
+    <div class="page-footer"><span>${SPEC.footer_left || ""}</span><span class="page-num-badge">1 / ${totalPages}</span></div>
+  </div>
+
+  <div class="page">
+    <div class="bom-header">
+      <div><h2>${(SPEC.bom && SPEC.bom.heading) || "Parts Inventory &amp; Color Plates"}</h2><p>${(SPEC.bom && SPEC.bom.subtitle) || ""}</p></div>
+      <div style="font-size:13px;font-weight:900;color:#14212b;background:#ffffff;border:2.5px solid #7cb0cf;padding:6px 14px;border-radius:10px;">${(SPEC.bom && SPEC.bom.summary_badge) || ""}</div>
+    </div>
+    <div class="bom-grid" id="bom-grid"></div>
+    <div class="print-tips-bar">${((SPEC.bom && SPEC.bom.tips) || []).map(t => `<div>${t}</div>`).join("")}</div>
+    <div class="page-footer"><span>${(SPEC.bom && SPEC.bom.footer) || "BILL OF MATERIALS"}</span><span class="page-num-badge">2 / ${totalPages}</span></div>
+  </div>
+  `;
+
+  (SPEC.pages || []).forEach((pg, pgIdx) => {
+    const pageNo = pgIdx + 3;
+    pagesHtml += `<div class="page">${buildStepPageInner(pg, pageNo)}<div class="page-footer"><span>${pg.footer || ""}</span><span class="page-num-badge">${pageNo} / ${totalPages}</span></div></div>`;
+  });
+}
 
 root.innerHTML = pagesHtml;
 
-// Render Cover
-const heroCfg = SPEC.cover_hero || {};
-document.getElementById("img-cover-hero").src = renderScene(
-  PARTS_DATA.map(p => ({ part: p, offset: [0,0,0] })),
-  heroCfg.eye || [-0.66, 0.66, -0.38], heroCfg.up || [0,0,1], 1500, 1020, heroCfg.pad || 1.10, 1.25
-).dataUrl;
-
-if (SPEC.cover_feature) {
-  const fCfg = SPEC.cover_feature;
-  document.getElementById("img-cover-feature").src = renderScene(
-    resolveSceneItems({ all_parts: true, offsets: fCfg.offsets || {} }),
-    fCfg.eye || [-0.72, 0.56, -0.40], fCfg.up || [0,0,1], 680, 400, fCfg.pad || 1.10, 1.3
+// Render Cover & BOM (Full Booklet mode only)
+if (!isSingleSheet) {
+  const heroCfg = SPEC.cover_hero || {};
+  document.getElementById("img-cover-hero").src = renderScene(
+    PARTS_DATA.map(p => ({ part: p, offset: [0,0,0] })),
+    heroCfg.eye || [-0.66, 0.66, -0.38], heroCfg.up || [0,0,1], 1500, 1020, heroCfg.pad || 1.10, 1.25
   ).dataUrl;
-}
 
-// Render BOM
-const bomGrid = document.getElementById("bom-grid");
-bomGrid.innerHTML = ((SPEC.bom && SPEC.bom.items) || []).map(b => {
-  const p = PARTS_BY_NAME[b.part];
-  const url = makeThumb(b.part, b.eye, b.up, 250, 210);
-  return `<div class="bom-card">
-    <img src="${url}" alt="${b.label}">
-    <div class="bom-meta">
-      <div class="bom-qty">${b.qty}×</div>
-      <div class="bom-name">${b.label}</div>
-      <div class="bom-chip"><span class="swatch-dot" style="background:${p.color}"></span>${b.plate || ""}</div>
-    </div>
-  </div>`;
-}).join("");
+  if (SPEC.cover_feature) {
+    const fCfg = SPEC.cover_feature;
+    document.getElementById("img-cover-feature").src = renderScene(
+      resolveSceneItems({ all_parts: true, offsets: fCfg.offsets || {} }),
+      fCfg.eye || [-0.72, 0.56, -0.40], fCfg.up || [0,0,1], 680, 400, fCfg.pad || 1.10, 1.3
+    ).dataUrl;
+  }
+
+  const bomGrid = document.getElementById("bom-grid");
+  bomGrid.innerHTML = ((SPEC.bom && SPEC.bom.items) || []).map(b => {
+    const p = PARTS_BY_NAME[b.part];
+    const url = makeThumb(b.part, b.eye, b.up, 250, 210);
+    return `<div class="bom-card">
+      <img src="${url}" alt="${b.label}">
+      <div class="bom-meta">
+        <div class="bom-qty">${b.qty}×</div>
+        <div class="bom-name">${b.label}</div>
+        <div class="bom-chip"><span class="swatch-dot" style="background:${p.color}"></span>${b.plate || ""}</div>
+      </div>
+    </div>`;
+  }).join("");
+}
 
 // Render Step Parts Boxes
 for (const pb of pendingPartsBoxes) {
@@ -794,16 +895,22 @@ document.title = "MANUAL_RENDER_COMPLETE";
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Build a LEGO-Creator-style visual PDF assembly manual from a Bambu Studio .3mf archive.")
+    parser = argparse.ArgumentParser(description="Build a LEGO-Creator-style visual PDF assembly manual or single-sheet PNG assembly card from a Bambu Studio .3mf archive.")
     parser.add_argument("--3mf", dest="path_3mf", required=True, help="Input Bambu Studio .3mf file with <assemble_item> 3D poses.")
     parser.add_argument("--spec", required=True, help="JSON specification file defining cover, BOM, and step scenes.")
-    parser.add_argument("--output", "-o", required=True, help="Output PDF file path.")
+    parser.add_argument("--output", "-o", required=True, help="Output .pdf or .png file path.")
+    parser.add_argument("--format", choices=["auto", "pdf", "png"], default="auto", help="Output format ('auto' infers from --output extension; 'png' renders a compact 11x8.5in single-sheet assembly card).")
     args = parser.parse_args()
+
+    out_fmt = args.format
+    if out_fmt == "auto":
+        out_fmt = "png" if args.output.lower().endswith(".png") else "pdf"
 
     chrome_bin = find_chrome_binary()
     parts, fil_colors = load_3mf_assembly_parts(args.path_3mf)
     with open(args.spec, "r", encoding="utf-8") as sf:
         spec = json.load(sf)
+    spec["_output_format"] = out_fmt
 
     html_str = (
         HTML_SHELL
@@ -817,21 +924,36 @@ def main():
         tf.write(html_str)
 
     try:
-        os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
-        cmd = [
-            chrome_bin,
-            "--headless=new",
-            "--disable-gpu-sandbox",
-            "--no-pdf-header-footer",
-            "--print-background",
-            "--virtual-time-budget=6000",
-            f"--print-to-pdf={os.path.abspath(args.output)}",
-            f"file://{html_path}",
-        ]
+        abs_out = os.path.abspath(args.output)
+        os.makedirs(os.path.dirname(abs_out), exist_ok=True)
+        if out_fmt == "png":
+            cmd = [
+                chrome_bin,
+                "--headless=new",
+                "--disable-gpu-sandbox",
+                "--hide-scrollbars",
+                "--window-size=1056,816",
+                "--force-device-scale-factor=2",
+                "--virtual-time-budget=6000",
+                f"--screenshot={abs_out}",
+                f"file://{html_path}",
+            ]
+        else:
+            cmd = [
+                chrome_bin,
+                "--headless=new",
+                "--disable-gpu-sandbox",
+                "--no-pdf-header-footer",
+                "--print-background",
+                "--virtual-time-budget=6000",
+                f"--print-to-pdf={abs_out}",
+                f"file://{html_path}",
+            ]
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-        if res.returncode != 0 or not os.path.exists(args.output):
+        if res.returncode != 0 or not os.path.exists(abs_out):
             raise RuntimeError(f"Headless Chrome failed ({res.returncode}): {res.stderr[-500:]}")
-        print(f"Successfully generated LEGO-style assembly manual: {args.output} ({os.path.getsize(args.output):,} bytes, {len(parts)} parts)")
+        kind = "single-sheet PNG assembly card" if out_fmt == "png" else "PDF assembly manual"
+        print(f"Successfully generated LEGO-style {kind}: {args.output} ({os.path.getsize(abs_out):,} bytes, {len(parts)} parts)")
     finally:
         if os.path.exists(html_path):
             os.remove(html_path)

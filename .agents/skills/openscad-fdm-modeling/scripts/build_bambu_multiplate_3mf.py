@@ -499,38 +499,92 @@ def build_multiplate_3mf(manifest, output_path, slicer_overrides=None, base_sett
     if not plates:
         raise ValueError("Manifest must contain at least one plate in 'plates'.")
 
-    # 1. Collect all unique mesh files
-    unique_files = []
+    # 1. Collect all mesh entries (supporting both single `file` items and multi-color `subparts` items)
+    # Each entry in `comp_entries` gets its own unique `/3D/Objects/object_{idx}.model` ID so multi-part
+    # groups can share their union bounding-box shift `(cx_u, cy_u, min_z_u)` cleanly.
+    raw_mesh_cache = {}
+
+    def _resolve_item_path(rel_or_abs):
+        p = rel_or_abs
+        if not os.path.isabs(p) and 'manifest_dir' in manifest:
+            p = os.path.join(manifest['manifest_dir'], p)
+        if not os.path.exists(p):
+            raise FileNotFoundError(f"Mesh file not found: {p}")
+        if p not in raw_mesh_cache:
+            raw_mesh_cache[p] = load_mesh(p)
+        return p
+
+    comp_entries = []  # list of dicts: {'idx': int, 'fpath': str, 'mesh': dict, 'shift': (cx, cy, cz)}
+    item_comp_map = {}  # id(item) -> {'sub_entries': [...], 'union_mesh': dict}
+
+    next_comp_idx = 1
     for plate in plates:
         for item in plate.get('items', []):
-            fpath = item['file']
-            if not os.path.isabs(fpath):
-                # Relative to manifest dir if manifest was loaded from file
-                if 'manifest_dir' in manifest:
-                    fpath = os.path.join(manifest['manifest_dir'], fpath)
-            if fpath not in unique_files:
-                unique_files.append(fpath)
+            if item.get('subparts'):
+                sub_specs = item['subparts']
+                resolved = [(_resolve_item_path(sp['file']), sp) for sp in sub_specs]
+                u_min_x = min(raw_mesh_cache[fp]['bbox'][0] for fp, _ in resolved)
+                u_max_x = max(raw_mesh_cache[fp]['bbox'][1] for fp, _ in resolved)
+                u_min_y = min(raw_mesh_cache[fp]['bbox'][2] for fp, _ in resolved)
+                u_max_y = max(raw_mesh_cache[fp]['bbox'][3] for fp, _ in resolved)
+                u_min_z = min(raw_mesh_cache[fp]['bbox'][4] for fp, _ in resolved)
+                u_max_z = max(raw_mesh_cache[fp]['bbox'][5] for fp, _ in resolved)
+                cx_u = 0.5 * (u_min_x + u_max_x)
+                cy_u = 0.5 * (u_min_y + u_max_y)
+                cz_u = u_min_z
 
-    file_to_idx = {f: i for i, f in enumerate(unique_files, start=1)}
+                # Combined mesh summary for adaptive layer height & assembly bbox centering
+                comb_verts = []
+                comb_tris = []
+                sub_entries = []
+                for fp, sp in resolved:
+                    m_sub = raw_mesh_cache[fp]
+                    v_off = len(comb_verts)
+                    comb_verts.extend(m_sub['verts'])
+                    comb_tris.extend((a + v_off, b + v_off, c + v_off) for a, b, c in m_sub['tris'])
+                    entry = {
+                        'idx': next_comp_idx,
+                        'fpath': fp,
+                        'mesh': m_sub,
+                        'shift': (cx_u, cy_u, cz_u),
+                        'name': sp.get('name', os.path.splitext(os.path.basename(fp))[0]),
+                        'extruder': str(sp.get('extruder', item.get('extruder', 1))),
+                    }
+                    next_comp_idx += 1
+                    comp_entries.append(entry)
+                    sub_entries.append(entry)
 
-    # 2. Load meshes
-    meshes = {}
-    for fpath in unique_files:
-        if not os.path.exists(fpath):
-            raise FileNotFoundError(f"Mesh file not found: {fpath}")
-        meshes[fpath] = load_mesh(fpath)
+                union_mesh = {
+                    'verts': comb_verts,
+                    'tris': comb_tris,
+                    'bbox': (u_min_x, u_max_x, u_min_y, u_max_y, u_min_z, u_max_z),
+                    'size': (u_max_x - u_min_x, u_max_y - u_min_y, u_max_z - u_min_z),
+                }
+                item_comp_map[id(item)] = {'sub_entries': sub_entries, 'union_mesh': union_mesh}
+            else:
+                fp = _resolve_item_path(item['file'])
+                m_single = raw_mesh_cache[fp]
+                b0, b1, b2, b3, b4, b5 = m_single['bbox']
+                entry = {
+                    'idx': next_comp_idx,
+                    'fpath': fp,
+                    'mesh': m_single,
+                    'shift': (0.5 * (b0 + b1), 0.5 * (b2 + b3), b4),
+                    'name': item.get('name', os.path.splitext(os.path.basename(fp))[0]),
+                    'extruder': str(item.get('extruder', 1)),
+                }
+                next_comp_idx += 1
+                comp_entries.append(entry)
+                item_comp_map[id(item)] = {'sub_entries': [entry], 'union_mesh': m_single}
 
     # 3. Generate component models: /3D/Objects/object_{idx}.model
     # Crucial Bambu Studio Invariant:
     # Each component file must define <object id="{idx}"> matching its index
     obj_models = {}
-    for fpath in unique_files:
-        idx = file_to_idx[fpath]
-        m = meshes[fpath]
-        min_x, max_x, min_y, max_y, min_z, max_z = m['bbox']
-        cx = (min_x + max_x) / 2.0
-        cy = (min_y + max_y) / 2.0
-        cz = min_z  # Sit bottom flat at Z = 0
+    for entry in comp_entries:
+        idx = entry['idx']
+        m = entry['mesh']
+        cx, cy, cz = entry['shift']
 
         verts_xml = [f'<vertex x="{x - cx:.6f}" y="{y - cy:.6f}" z="{z - cz:.6f}" />' for x, y, z in m['verts']]
         tris_xml = [f'<triangle v1="{v1}" v2="{v2}" v3="{v3}" />' for v1, v2, v3 in m['tris']]
@@ -557,17 +611,175 @@ def build_multiplate_3mf(manifest, output_path, slicer_overrides=None, base_sett
   <item objectid="{idx}" p:UUID="{item_uuid}" transform="1 0 0 0 1 0 0 0 1 0 0 0" printable="1"/>
  </build>
 </model>'''
-        obj_models[fpath] = model_xml
+        obj_models[idx] = model_xml
 
-    # 4. Construct root model and layout plates on virtual canvas (ceil(sqrt(N)) cols x 307.2 mm pitch)
+    # 4. Pre-compute per-plate active filaments, bounding boxes & intelligent "No Sparse Layers" clearance
+    raw_overrides = {}
+    if 'slicer_settings' in manifest and isinstance(manifest['slicer_settings'], dict):
+        raw_overrides.update(manifest['slicer_settings'])
+    if slicer_overrides and isinstance(slicer_overrides, dict):
+        raw_overrides.update(slicer_overrides)
+
+    # Warn if any manifest item uses "position" instead of "offset"
+    for plate in plates:
+        for item in plate.get('items', []):
+            if 'position' in item and 'offset' not in item and 'pos' not in item:
+                print(
+                    f"Warning: Item '{item.get('name', item.get('file', '?'))}' uses 'position' instead of 'offset' "
+                    f"(will default to plate-center (0, 0) offset stacking). Use 'offset': [dx, dy]."
+                )
+
+    # Analyze per-plate active extruders, monochrome Z-spans, and local bounding boxes (256x256 plate)
+    plate_analysis = []
+    multicolor_plate_indices = set()
+    for p_idx, plate in enumerate(plates, start=1):
+        ext_z_ranges = {}
+        px0, py0, px1, py1, pz_max = 1e9, 1e9, -1e9, -1e9, 0.0
+        for item in plate.get('items', []):
+            comp_bundle = item_comp_map[id(item)]
+            sub_entries = comp_bundle['sub_entries']
+            u_mesh = comp_bundle['union_mesh']
+            dx, dy = item['pos'] if 'pos' in item else item.get('offset', (0, 0))
+            sx, sy, sz = u_mesh['size']
+            lx, ly = 128.0 + float(dx), 128.0 + float(dy)
+            px0 = min(px0, lx - sx / 2.0)
+            px1 = max(px1, lx + sx / 2.0)
+            py0 = min(py0, ly - sy / 2.0)
+            py1 = max(py1, ly + sy / 2.0)
+            pz_max = max(pz_max, sz)
+            item_z0 = u_mesh['bbox'][4]
+            for se in sub_entries:
+                ex_id = str(se['extruder'])
+                se_z0 = max(0.0, se['mesh']['bbox'][4] - item_z0)
+                se_z1 = max(se_z0, se['mesh']['bbox'][5] - item_z0)
+                if ex_id not in ext_z_ranges:
+                    ext_z_ranges[ex_id] = [se_z0, se_z1]
+                else:
+                    ext_z_ranges[ex_id][0] = min(ext_z_ranges[ex_id][0], se_z0)
+                    ext_z_ranges[ex_id][1] = max(ext_z_ranges[ex_id][1], se_z1)
+
+        is_mc = len(ext_z_ranges) >= 2
+        if is_mc:
+            multicolor_plate_indices.add(p_idx)
+        has_mono_span = False
+        if is_mc and pz_max > 0.0:
+            # Check if >= 3.0 mm of plate height is monochrome (below second color start or above second-highest color end)
+            starts = sorted(r[0] for r in ext_z_ranges.values())
+            ends = sorted(r[1] for r in ext_z_ranges.values())
+            bottom_mono = starts[1]
+            top_mono = max(0.0, pz_max - ends[-2])
+            has_mono_span = (bottom_mono + top_mono) >= 3.0
+
+        plate_analysis.append({
+            'p_idx': p_idx,
+            'plate_id': plate.get('id', p_idx),
+            'is_mc': is_mc,
+            'has_mono_span': has_mono_span,
+            'n_items': len(plate.get('items', [])),
+            'bbox': (px0, py0, px1, py1, pz_max),
+        })
+
+    # Intelligent global "No Sparse Layers" clearance solver (X2D rear-zone prime tower)
+    # Bambu Studio wipe_tower_no_sparse_layers is a single global scalar, so "auto" requires
+    # EVERY multi-color plate to pass clearance & compatibility checks (never placing tower in front of taller objects).
+    raw_nsl = raw_overrides.get('_no_sparse_layers', raw_overrides.get('wipe_tower_no_sparse_layers'))
+    nsl_mode = None
+    if raw_nsl is not None:
+        s_nsl = str(raw_nsl).strip().lower()
+        nsl_mode = 'auto' if s_nsl == 'auto' else ('1' if s_nsl in ('1', 'true') else '0')
+
+    auto_plate_dy_shifts = {}
+    resolved_nsl_override = None
+    if nsl_mode in ('auto', '1'):
+        # Conservative X2D rear-right prime tower box (default tower center ~(182.5, 210.2), 35x35mm + brim margin)
+        tx0, tx1, ty0, ty1 = 165.0, 205.0, 190.0, 232.0
+        clearance_r = 62.0   # X2D extruder_clearance_max_radius = 60 mm + 2 mm margin
+        rod_h = 32.8         # X2D extruder_clearance_height_to_rod
+        lid_h = 133.0        # X2D extruder_clearance_height_to_lid
+        left_excl_x = 22.0   # X2D Left-nozzle-only strip is X in [0..20.5]
+        min_front_y = 16.0
+
+        timelapse_smooth = str(raw_overrides.get('timelapse_type', '0')) == '1'
+        by_object = str(raw_overrides.get('print_sequence', 'by layer')).strip().lower() == 'by object'
+        mc_plates = [pa for pa in plate_analysis if pa['is_mc']]
+
+        if nsl_mode == 'auto':
+            fail_reason = None
+            if not mc_plates:
+                fail_reason = "no multi-color plates"
+            elif not any(pa['has_mono_span'] for pa in mc_plates):
+                fail_reason = "no monochrome Z-span >= 3 mm to benefit from skipping sparse layers"
+            elif timelapse_smooth:
+                fail_reason = "incompatible with Smooth Timelapse (timelapse_type=1)"
+            elif by_object:
+                fail_reason = "incompatible with print_sequence='by object'"
+            else:
+                proposed_shifts = {}
+                for pa in mc_plates:
+                    px0, py0, px1, py1, pz_max = pa['bbox']
+                    if pz_max > lid_h:
+                        fail_reason = f"Plate {pa['plate_id']} height {pz_max:.1f} mm exceeds X2D lid clearance ({lid_h} mm)"
+                        break
+                    if px0 < left_excl_x:
+                        fail_reason = f"Plate {pa['plate_id']} X_min={px0:.1f} mm intrudes into X2D left-nozzle-only strip (< {left_excl_x} mm)"
+                        break
+                    dx_gap = max(0.0, tx0 - px1, px0 - tx1)
+                    dy_gap = max(0.0, ty0 - py1, py0 - ty1)
+                    euc_gap = math.hypot(dx_gap, dy_gap)
+                    needs_rod_y = pz_max > rod_h
+                    already_clear = (euc_gap >= clearance_r) and (not needs_rod_y or py1 <= ty0 - clearance_r)
+                    if not already_clear:
+                        target_py1 = ty0 - clearance_r
+                        shift_y = target_py1 - py1
+                        if shift_y < 0.0 and (py0 + shift_y) >= min_front_y:
+                            proposed_shifts[pa['p_idx']] = round(shift_y, 2)
+                        else:
+                            fail_reason = (
+                                f"Plate {pa['plate_id']} footprint (Y=[{py0:.1f}..{py1:.1f}], Z={pz_max:.1f} mm) "
+                                f"cannot shift clear of rear Prime Tower without leaving build plate"
+                            )
+                            break
+                if fail_reason is None:
+                    auto_plate_dy_shifts = proposed_shifts
+                    resolved_nsl_override = "1"
+                    for p_i, sy_val in sorted(auto_plate_dy_shifts.items()):
+                        print(f"  [No Sparse Layers auto] Shifted Plate {p_i} items by dY={sy_val:+.1f} mm to clear rear Prime Tower.")
+            if fail_reason is not None:
+                resolved_nsl_override = "0"
+                print(f"  [No Sparse Layers auto] Kept wipe_tower_no_sparse_layers='0' ({fail_reason}).")
+        else:
+            # Explicit force-on ("1"): still auto-shift if safe, else warn loudly
+            resolved_nsl_override = "1"
+            for pa in mc_plates:
+                px0, py0, px1, py1, pz_max = pa['bbox']
+                dx_gap = max(0.0, tx0 - px1, px0 - tx1)
+                dy_gap = max(0.0, ty0 - py1, py0 - ty1)
+                euc_gap = math.hypot(dx_gap, dy_gap)
+                needs_rod_y = pz_max > rod_h
+                already_clear = (euc_gap >= clearance_r) and (not needs_rod_y or py1 <= ty0 - clearance_r) and (pz_max <= lid_h)
+                if not already_clear:
+                    target_py1 = ty0 - clearance_r
+                    shift_y = target_py1 - py1
+                    if pz_max <= lid_h and shift_y < 0.0 and (py0 + shift_y) >= min_front_y:
+                        auto_plate_dy_shifts[pa['p_idx']] = round(shift_y, 2)
+                        print(f"  [No Sparse Layers] Shifted Plate {pa['p_idx']} items by dY={shift_y:+.1f} mm to clear rear Prime Tower.")
+                    else:
+                        print(
+                            f"Warning: wipe_tower_no_sparse_layers='1' forced, but Plate {pa['plate_id']} "
+                            f"(Y=[{py0:.1f}..{py1:.1f}], Z={pz_max:.1f} mm) may collide with X2D Prime Tower exclusion zone!"
+                        )
+    elif nsl_mode == '0':
+        resolved_nsl_override = "0"
+
+    # Construct root model and layout plates on virtual canvas (ceil(sqrt(N)) cols x 307.2 mm pitch)
     root_resources_xml = []
     root_build_xml = []
     model_settings_objects_xml = []
     model_settings_plates_xml = []
     assemble_items_xml = []
-    placed_object_meshes = []  # (1-based object index, mesh_dict, item_dict)
+    placed_object_meshes = []  # (1-based object index, mesh_dict, item_dict, p_idx)
 
-    global_item_counter = len(unique_files) + 1  # Start right after component mesh IDs (e.g. 2 when 1 mesh)
+    global_item_counter = len(comp_entries) + 1  # Start right after component mesh IDs
     identify_id_counter = 79
 
     # Determine number of project filaments for plate metadata
@@ -603,35 +815,63 @@ def build_multiplate_3mf(manifest, output_path, slicer_overrides=None, base_sett
             identify_id = identify_id_counter
             identify_id_counter += 22
 
-            fpath = item['file']
-            if not os.path.isabs(fpath) and 'manifest_dir' in manifest:
-                fpath = os.path.join(manifest['manifest_dir'], fpath)
+            comp_bundle = item_comp_map[id(item)]
+            sub_entries = comp_bundle['sub_entries']
+            u_mesh = comp_bundle['union_mesh']
+            placed_object_meshes.append((len(placed_object_meshes) + 1, u_mesh, item, p_idx))
 
-            mesh_idx = file_to_idx[fpath]
-            placed_object_meshes.append((len(placed_object_meshes) + 1, meshes[fpath], item))
-            item_name = item.get('name', os.path.splitext(os.path.basename(fpath))[0])
-            item_extruder = str(item.get('extruder', 1))
+            default_base = os.path.splitext(os.path.basename(sub_entries[0]['fpath']))[0]
+            item_name = item.get('name', default_base)
+            item_extruder = str(item.get('extruder', sub_entries[0]['extruder']))
 
             if 'pos' in item:
                 dx, dy = item['pos']
             else:
                 dx, dy = item.get('offset', (0, 0))
 
-            world_x = plate_cx + dx
+            dy = float(dy) + auto_plate_dy_shifts.get(p_idx, 0.0)
+            world_x = plate_cx + float(dx)
             world_y = plate_cy + dy
             world_z = 0.0
 
-            obj_path = f"/3D/Objects/object_{mesh_idx}.model"
-            comp_uuid = str(uuid.uuid4())
             top_obj_uuid = str(uuid.uuid4())
             item_uuid = str(uuid.uuid4())
-            part_uuid = str(uuid.uuid4())
-            face_cnt = len(meshes[fpath]['tris'])
-            half_z = meshes[fpath]['size'][2] / 2.0
+            total_face_cnt = sum(len(se['mesh']['tris']) for se in sub_entries)
+            half_z = u_mesh['size'][2] / 2.0
+
+            comp_xml_lines = []
+            parts_xml_lines = []
+            for se in sub_entries:
+                se_idx = se['idx']
+                se_path = f"/3D/Objects/object_{se_idx}.model"
+                se_comp_uuid = str(uuid.uuid4())
+                se_part_uuid = str(uuid.uuid4())
+                se_faces = len(se['mesh']['tris'])
+                se_half_z = se['mesh']['size'][2] / 2.0
+                comp_xml_lines.append(
+                    f'    <component p:path="{se_path}" objectid="{se_idx}" p:UUID="{se_comp_uuid}" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>'
+                )
+                ext_meta_line = (
+                    f'      <metadata key="extruder" value="{xml_escape(se["extruder"])}"/>\n'
+                    if len(sub_entries) > 1 or se['extruder'] != item_extruder
+                    else ''
+                )
+                part_id_attr = se_idx if len(sub_entries) > 1 else 1
+                parts_xml_lines.append(f'''    <part id="{part_id_attr}" subtype="normal_part" uuid="{se_part_uuid}">
+      <metadata key="name" value="{xml_escape(se['name'])}"/>
+{ext_meta_line}      <metadata key="matrix" value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"/>
+      <metadata key="source_file" value="{xml_escape(os.path.basename(se['fpath']))}"/>
+      <metadata key="source_object_id" value="-1"/>
+      <metadata key="source_volume_id" value="-1"/>
+      <metadata key="source_offset_x" value="0"/>
+      <metadata key="source_offset_y" value="0"/>
+      <metadata key="source_offset_z" value="{se_half_z:.6f}"/>
+      <mesh_stat face_count="{se_faces}" edges_fixed="0" degenerate_facets="0" facets_removed="0" facets_reversed="0" backwards_edges="0"/>
+    </part>''')
 
             root_resources_xml.append(f'''  <object id="{item_id}" p:UUID="{top_obj_uuid}" type="model">
    <components>
-    <component p:path="{obj_path}" objectid="{mesh_idx}" p:UUID="{comp_uuid}" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>
+{chr(10).join(comp_xml_lines)}
    </components>
   </object>''')
 
@@ -653,18 +893,8 @@ def build_multiplate_3mf(manifest, output_path, slicer_overrides=None, base_sett
             model_settings_objects_xml.append(f'''  <object id="{item_id}">
     <metadata key="name" value="{xml_escape(item_name)}"/>
     <metadata key="extruder" value="{xml_escape(item_extruder)}"/>
-    <metadata face_count="{face_cnt}"/>
-{"".join(item_slicer_meta_lines)}    <part id="1" subtype="normal_part" uuid="{part_uuid}">
-      <metadata key="name" value="{xml_escape(item_name)}"/>
-      <metadata key="matrix" value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"/>
-      <metadata key="source_file" value="{xml_escape(os.path.basename(fpath))}"/>
-      <metadata key="source_object_id" value="-1"/>
-      <metadata key="source_volume_id" value="-1"/>
-      <metadata key="source_offset_x" value="0"/>
-      <metadata key="source_offset_y" value="0"/>
-      <metadata key="source_offset_z" value="{half_z:.6f}"/>
-      <mesh_stat face_count="{face_cnt}" edges_fixed="0" degenerate_facets="0" facets_removed="0" facets_reversed="0" backwards_edges="0"/>
-    </part>
+    <metadata face_count="{total_face_cnt}"/>
+{"".join(item_slicer_meta_lines)}{chr(10).join(parts_xml_lines)}
   </object>''')
 
             plate_instances_xml.append(f'''    <model_instance>
@@ -674,14 +904,14 @@ def build_multiplate_3mf(manifest, output_path, slicer_overrides=None, base_sett
     </model_instance>''')
 
             # Bambu Studio Assembly View (<assemble_item>):
-            # Bambu Studio centers each loaded mesh in memory around its 3D bbox midpoint c_src,
+            # Bambu Studio centers each loaded object assembly in memory around its union 3D bbox midpoint c_src,
             # so v_mem = v_src - c_src. To map source CAD vertices v_src -> R * v_src + t in
             # Assembly View, we set t_inst = R * c_src + t!
             asm_tf_spec = item.get('assemble_transform')
             asm_off_spec = item.get('assemble_offset', (0.0, 0.0, 0.0))
             asm_off_str = f"{float(asm_off_spec[0]):.6g} {float(asm_off_spec[1]):.6g} {float(asm_off_spec[2]):.6g}"
             if asm_tf_spec is not None:
-                b_min_x, b_max_x, b_min_y, b_max_y, b_min_z, b_max_z = meshes[fpath]['bbox']
+                b_min_x, b_max_x, b_min_y, b_max_y, b_min_z, b_max_z = u_mesh['bbox']
                 c_src_x = 0.5 * (b_min_x + b_max_x)
                 c_src_y = 0.5 * (b_min_y + b_max_y)
                 c_src_z = 0.5 * (b_min_z + b_max_z)
@@ -708,7 +938,8 @@ def build_multiplate_3mf(manifest, output_path, slicer_overrides=None, base_sett
                 asm_tf_str = f"1 0 0 0 1 0 0 0 1 {world_x:.4f} {world_y:.4f} {half_z:.4f}"
 
             assemble_items_xml.append(f'   <assemble_item object_id="{item_id}" instance_id="0" transform="{asm_tf_str}" offset="{asm_off_str}" />')
-            assemble_items_xml.append(f'   <assemble_item object_id="{item_id}" volume_id="0" transform="1 0 0 0 1 0 0 0 1 0 0 0" />')
+            for vol_i in range(len(sub_entries)):
+                assemble_items_xml.append(f'   <assemble_item object_id="{item_id}" volume_id="{vol_i}" transform="1 0 0 0 1 0 0 0 1 0 0 0" />')
 
         model_settings_plates_xml.append(f'''  <plate>
     <metadata key="plater_id" value="{plate_id}"/>
@@ -736,7 +967,7 @@ def build_multiplate_3mf(manifest, output_path, slicer_overrides=None, base_sett
 </model>'''
 
     # Construct 3D/_rels/3dmodel.model.rels
-    rels_lines = [f' <Relationship Target="/3D/Objects/object_{file_to_idx[f]}.model" Id="rel-{file_to_idx[f]}" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>' for f in unique_files]
+    rels_lines = [f' <Relationship Target="/3D/Objects/object_{se["idx"]}.model" Id="rel-{se["idx"]}" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>' for se in comp_entries]
     model_rels_xml = f'''<?xml version="1.0" encoding="UTF-8"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
 {"".join(rels_lines)}
@@ -776,6 +1007,9 @@ def build_multiplate_3mf(manifest, output_path, slicer_overrides=None, base_sett
     var_lh_enabled = combined_overrides.pop('_variable_layer_height', False) or manifest.get('variable_layer_height', False)
     var_lh_quality = float(combined_overrides.pop('_adaptive_quality', manifest.get('adaptive_quality', 0.0)))
     var_lh_smooth_r = int(combined_overrides.pop('_adaptive_smooth_radius', manifest.get('adaptive_smooth_radius', 1)))
+    combined_overrides.pop('_no_sparse_layers', None)
+    if resolved_nsl_override is not None:
+        combined_overrides['wipe_tower_no_sparse_layers'] = resolved_nsl_override
 
     # Bed type normalization:
     BED_UI_MAP = {
@@ -1010,11 +1244,35 @@ def build_multiplate_3mf(manifest, output_path, slicer_overrides=None, base_sett
 
     settings_dict['curr_bed_type'] = clean_ui_bed
 
+    # Ensure X2D dual-nozzle flush matrix (2 * N * N) & vector (2 * N) and wipe_tower_x/y plate arrays match project size
+    # (default_bambu_project_settings.json ships with 2-element ["0","0"] placeholders that fail Bambu Studio CLI slicing when N >= 2)
+    if num_fils >= 2:
+        fm = settings_dict.get('flush_volumes_matrix')
+        if not isinstance(fm, list) or len(fm) != 2 * num_fils * num_fils:
+            settings_dict['flush_volumes_matrix'] = [
+                "0" if i == j else "280"
+                for _ in range(2) for i in range(num_fils) for j in range(num_fils)
+            ]
+        fv = settings_dict.get('flush_volumes_vector')
+        if not isinstance(fv, list) or len(fv) != 2 * num_fils:
+            settings_dict['flush_volumes_vector'] = ["140"] * (2 * num_fils)
+    min_tower_slots = max(8, len(plates))
+    for tw_key, tw_def in (('wipe_tower_x', '165'), ('wipe_tower_y', '210.235')):
+        arr = settings_dict.get(tw_key)
+        if isinstance(arr, list) and len(arr) < min_tower_slots:
+            fill_v = arr[-1] if arr else tw_def
+            settings_dict[tw_key] = arr + [fill_v] * (min_tower_slots - len(arr))
+
     # Compute different_settings_to_system so Bambu Studio recognizes all filament & machine
     # presets as 100% unmodified system presets (preventing any "Customized Preset" popup!)
+    _NON_PROC_DIFF_KEYS = {
+        'curr_bed_type', 'different_settings_to_system',
+        'flush_volumes_matrix', 'flush_volumes_vector',
+        'wipe_tower_x', 'wipe_tower_y',
+    }
     proc_diff_keys = sorted(
         k for k, v in settings_dict.items()
-        if k not in ('curr_bed_type', 'different_settings_to_system') and baseline_proc_snapshot.get(k) != v
+        if k not in _NON_PROC_DIFF_KEYS and baseline_proc_snapshot.get(k) != v
     )
     settings_dict['different_settings_to_system'] = [";".join(proc_diff_keys)] + ([""] * num_fils) + [""]
 
@@ -1027,7 +1285,7 @@ def build_multiplate_3mf(manifest, output_path, slicer_overrides=None, base_sett
 
     cut_objs_xml = "\n".join(
         f' <object id="{obj_idx}">\n  <cut_id id="0" check_sum="1" connectors_cnt="0"/>\n </object>'
-        for obj_idx, _, _ in placed_object_meshes
+        for obj_idx, _, _, _ in placed_object_meshes
     )
     cut_info_xml = f'''<?xml version="1.0" encoding="utf-8"?>
 <objects>
@@ -1035,6 +1293,22 @@ def build_multiplate_3mf(manifest, output_path, slicer_overrides=None, base_sett
 </objects>'''
 
     # Generate Metadata/layer_heights_profile.txt if Variable Layer Height is requested
+    # Guard against Bambu Studio's restriction: multi-object multi-color plates sharing a prime tower
+    # require uniform layer heights across all objects on that plate.
+    vlh_skip_plates = set()
+    if var_lh_enabled:
+        mc_vlh_counts = {}
+        for _, _, item_dict, p_i in placed_object_meshes:
+            if p_i in multicolor_plate_indices and item_dict.get('variable_layer_height', True) is not False:
+                mc_vlh_counts[p_i] = mc_vlh_counts.get(p_i, 0) + 1
+        for p_i, cnt in mc_vlh_counts.items():
+            if cnt >= 2:
+                vlh_skip_plates.add(p_i)
+                print(
+                    f"Warning: Skipping per-object Variable Layer Height on Plate {p_i} "
+                    f"({cnt} objects share a multi-color prime tower; Bambu Studio requires uniform layer heights across objects)."
+                )
+
     layer_heights_profile_lines = []
     if var_lh_enabled:
         first_lh = float(settings_dict.get('initial_layer_print_height', settings_dict.get('layer_height', 0.20)))
@@ -1044,8 +1318,8 @@ def build_multiplate_3mf(manifest, output_path, slicer_overrides=None, base_sett
         min_lh = float(min_lh_cfg[0] if isinstance(min_lh_cfg, list) else min_lh_cfg)
         max_lh = float(max_lh_cfg[0] if isinstance(max_lh_cfg, list) else max_lh_cfg)
 
-        for obj_idx, m_dict, item_dict in placed_object_meshes:
-            if item_dict.get('variable_layer_height', True) is False:
+        for obj_idx, m_dict, item_dict, p_i in placed_object_meshes:
+            if item_dict.get('variable_layer_height', True) is False or p_i in vlh_skip_plates:
                 continue
             pairs = compute_adaptive_layer_height_profile(
                 m_dict,
@@ -1089,9 +1363,9 @@ def build_multiplate_3mf(manifest, output_path, slicer_overrides=None, base_sett
         z.writestr('3D/3dmodel.model', root_3dmodel_xml)
         z.writestr('3D/_rels/3dmodel.model.rels', model_rels_xml)
 
-        for fpath in unique_files:
-            idx = file_to_idx[fpath]
-            z.writestr(f'3D/Objects/object_{idx}.model', obj_models[fpath])
+        for se in comp_entries:
+            idx = se['idx']
+            z.writestr(f'3D/Objects/object_{idx}.model', obj_models[idx])
 
         if layer_heights_profile_lines:
             z.writestr('Metadata/layer_heights_profile.txt', "\n".join(layer_heights_profile_lines) + "\n")
@@ -1132,7 +1406,9 @@ def main():
     parser.add_argument('--layer-height', type=float, default=None, help="Override layer height (e.g. 0.20)")
     parser.add_argument('--initial-layer-height', type=float, default=None, help="Override initial layer print height (defaults to the process preset's native initial layer height, e.g. 0.20mm on 0.4 nozzle or 0.30mm on 0.6 nozzle)")
     parser.add_argument('--infill-density', type=str, default=None, help="Override infill density (e.g. '15%%')")
-    parser.add_argument('--infill-pattern', type=str, default=None, help="Override infill pattern (e.g. 'gyroid')")
+    parser.add_argument('--infill-pattern', type=str, default=None, help="Override infill pattern (e.g. 'gyroid', 'crosshatch')")
+    parser.add_argument('--infill-combination', type=str, choices=['0', '1'], default=None, help="Combine infill every 2 layers (1=ON for rigid PLA/PETG with fine/variable layers; 0=OFF for TPU/engineering/thick nozzles)")
+    parser.add_argument('--no-sparse-layers', type=str, choices=['auto', '0', '1'], default=None, help="Prime tower 'No sparse layers' ('auto'=enable globally only if all multi-color plates safely clear rear Prime Tower, else fallback to 0; '0'=off; '1'=force on)")
     parser.add_argument('--enable-support', type=str, choices=['0', '1'], default=None, help="Override support (0=disabled, 1=enabled)")
     parser.add_argument('--wall-loops', type=str, default=None, help="Override wall loops count (e.g. '6')")
     parser.add_argument('--wall-generator', type=str, choices=['arachne', 'classic'], default=None, help="Override wall generator ('arachne' [default] or 'classic')")
@@ -1158,6 +1434,10 @@ def main():
         slicer_overrides['sparse_infill_density'] = args.infill_density if args.infill_density.endswith('%') else f"{args.infill_density}%"
     if args.infill_pattern is not None:
         slicer_overrides['sparse_infill_pattern'] = args.infill_pattern
+    if args.infill_combination is not None:
+        slicer_overrides['infill_combination'] = args.infill_combination
+    if args.no_sparse_layers is not None:
+        slicer_overrides['_no_sparse_layers'] = args.no_sparse_layers
     if args.enable_support is not None:
         slicer_overrides['enable_support'] = args.enable_support
     if args.wall_loops is not None:

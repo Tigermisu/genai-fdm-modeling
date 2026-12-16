@@ -14,6 +14,7 @@ This repository provides modular `agentskills.io` workflows for designing, valid
 | **`python-manifold-fdm`** | Designing directly to STL in Python (`manifold3d` + `numpy`) without OpenSCAD, optimizing spin/inertia physics, or running multi-phase boolean clash sweeps | [`.agents/skills/python-manifold-fdm/SKILL.md`](.agents/skills/python-manifold-fdm/SKILL.md) |
 | **`fdm-surface-texturing`** | Applying procedural or heightmap 3D surface displacement (wood, leather, knurling, stone) in-place to existing `.3mf` or `.stl` files | [`.agents/skills/fdm-surface-texturing/SKILL.md`](.agents/skills/fdm-surface-texturing/SKILL.md) |
 | **`fdm-logo-signage`** | Converting 2D logos, emblems, or artwork (`PNG`/`JPG`/`WEBP`/`SVG`) into multi-part color-separated signs, inlays, and wall stencils | [`.agents/skills/fdm-logo-signage/SKILL.md`](.agents/skills/fdm-logo-signage/SKILL.md) |
+| **`playforever-vehicle-design`** | Designing Playforever-inspired heirloom toy vehicles (cars, open-wheel racers, trucks, vans, aircraft, watercraft) in OpenSCAD + BOSL2 | [`.agents/skills/playforever-vehicle-design/SKILL.md`](.agents/skills/playforever-vehicle-design/SKILL.md) |
 
 ---
 
@@ -40,7 +41,7 @@ Choose the CAD backend based on **(1) the user's available environment**, **(2) 
    - Place every project's source files, `.stl`s, `.3mf`s, `DESIGN_NOTES.md`, and `previews/*.png` inside `<project_name>/`. Never leave loose modeling artifacts in the repository root.
    - If the target subfolder is unclear, confirm with `ask_question` before creating files.
 2. **Interactive Scoping First (`ask_question`)**:
-   - Before writing geometry, clarify missing specs: subfolder name, critical dimensions, fit clearances (`0.12` press / `0.25` slip / `0.40` loose), fasteners vs. snap-fits/clocked threads, nozzle size (`0.2`/`0.4`/`0.6`/`0.8 mm`), material, and dual-nozzle needs.
+   - Before writing geometry, clarify missing specs: subfolder name, critical dimensions, fit clearances (`0.12` press / `0.25` slip / `0.40` loose), fasteners vs. snap-fits/clocked threads, nozzle size (`0.2`/`0.4`/`0.6`/`0.8 mm`), material, dual-nozzle needs, and assembly guide format (for multi-part prints: compact single-sheet PNG card vs. full LEGO-style PDF booklet, recommended by complexity).
 3. **Unified Cross-Skill Verification Contract**:
    - Regardless of whether meshes originate from OpenSCAD or Python `manifold3d`, run the full verification loop before finalizing:
      1. **Visual Render & Inspection**: `render_previews.sh` (`.scad`) or `render_stl_views.py` (`.stl`) → inspect **every** PNG via `read_file` (check `Z = 0` seating, overhangs, bores in X-section, proportions).
@@ -86,9 +87,9 @@ If using the optional `openscad-playground-api` REST daemon, check `http://local
 
 ### 3. Optional Integrations
 
-- **Bambu Studio** (`/Applications/BambuStudio.app` on macOS): Used automatically by `build_bambu_multiplate_3mf.py` to resolve official system filament presets and supports headless plate verification (`--export-png 0`).
+- **Bambu Studio** (`/Applications/BambuStudio.app` on macOS): Used automatically by `build_bambu_multiplate_3mf.py` to resolve official system filament presets and by `audit_fdm_project.py` for live multi-color `--slice` validation (plus `--export-png 0` plate checks).
 - **Node.js 18–20+**: Required for `fdm-surface-texturing` scripts (`inspect_3mf_project.mjs`, `verify_3mf_preservation.mjs`).
-- **Google Chrome / Chromium**: Optional headless `--print-to-pdf` backend for `build_lego_assembly_manual.py`.
+- **Google Chrome / Chromium**: Optional headless `--print-to-pdf` / `--screenshot` backend for `build_lego_assembly_manual.py` (full PDF booklets & single-sheet PNG assembly cards).
 
 ---
 

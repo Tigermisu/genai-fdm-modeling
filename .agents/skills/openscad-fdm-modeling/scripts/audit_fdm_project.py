@@ -92,18 +92,56 @@ def parse_scad_parameters(scad_path):
     return params, pitches
 
 
+def _find_openscad_cli():
+    """Locate OpenSCAD CLI, preferring Manifold-capable OpenSCAD 2025+ installs."""
+    candidates = []
+    if os.environ.get("OPENSCAD_BIN"):
+        candidates.append(os.environ["OPENSCAD_BIN"])
+    candidates.extend([
+        "/Applications/OpenSCAD-Snapshot.app/Contents/MacOS/OpenSCAD",
+        "/Applications/OpenSCAD-Nightly.app/Contents/MacOS/OpenSCAD",
+        "openscad",
+        "/Applications/OpenSCAD.app/Contents/MacOS/OpenSCAD",
+    ])
+    fallback = None
+    for cand in candidates:
+        if os.path.isabs(cand) and not os.access(cand, os.X_OK):
+            continue
+        try:
+            res = subprocess.run([cand, "--help"], capture_output=True, text=True, timeout=5)
+            help_txt = res.stdout + "\n" + res.stderr
+            if "Manifold" in help_txt:
+                return cand, True
+            if fallback is None:
+                fallback = (cand, False)
+        except Exception:
+            continue
+    return fallback if fallback else ("openscad", False)
+
+
 def check_scad_syntax(scad_path, repo_root):
-    """Run OpenSCAD CLI syntax/echo check."""
+    """Run OpenSCAD CLI syntax/echo check (preferring Manifold-capable OpenSCAD 2025+)."""
     env = os.environ.copy()
+    libs_paths = []
+    home_libs = os.path.expanduser("~/Documents/OpenSCAD/libraries")
+    if os.path.isdir(home_libs):
+        libs_paths.append(home_libs)
     libs_dir = os.path.join(repo_root, "openscad-playground-api", "libs")
-    if os.path.isdir(libs_dir) and "OPENSCADPATH" not in env:
-        env["OPENSCADPATH"] = libs_dir
+    if os.path.isdir(libs_dir):
+        libs_paths.append(libs_dir)
+    if libs_paths and "OPENSCADPATH" not in env:
+        env["OPENSCADPATH"] = ":".join(libs_paths)
+
+    oscad_bin, has_manifold = _find_openscad_cli()
+    cmd = [oscad_bin]
+    if has_manifold:
+        cmd.append("--backend=Manifold")
 
     with tempfile.NamedTemporaryFile(suffix=".echo", delete=False) as tmp:
         tmp_path = tmp.name
     try:
         proc = subprocess.run(
-            ["openscad", "-o", tmp_path, scad_path],
+            cmd + ["-o", tmp_path, scad_path],
             env=env,
             capture_output=True,
             text=True,
@@ -401,6 +439,10 @@ def audit_3mf(path, scad_pitches):
         line_w = float(cfg.get("outer_wall_line_width", "0.42"))
         infill_density = cfg.get("sparse_infill_density", "15%")
         infill_pattern = cfg.get("sparse_infill_pattern", "gyroid")
+        infill_combination = str(cfg.get("infill_combination", "0"))
+        no_sparse_layers = str(cfg.get("wipe_tower_no_sparse_layers", "0"))
+        flush_matrix = cfg.get("flush_volumes_matrix", [])
+        flush_vector = cfg.get("flush_volumes_vector", [])
         brim_type = cfg.get("brim_type", "auto_brim")
         brim_width = float(cfg.get("brim_width", "0"))
         fil_id = cfg.get("filament_settings_id", [])
@@ -430,6 +472,9 @@ def audit_3mf(path, scad_pitches):
             "bottom_shell_layers": cfg.get("bottom_shell_layers"),
             "sparse_infill_density": infill_density,
             "sparse_infill_pattern": infill_pattern,
+            "infill_combination": infill_combination,
+            "wipe_tower_no_sparse_layers": no_sparse_layers,
+            "flush_volumes_matrix_len": len(flush_matrix) if isinstance(flush_matrix, list) else 0,
             "brim_type": brim_type,
             "brim_width": brim_width,
             "enable_support": cfg.get("enable_support"),
@@ -475,15 +520,22 @@ def audit_3mf(path, scad_pitches):
 
         # Parse Metadata/model_settings.config for active object extruders & multi-plate registration
         active_extruders = set()
+        obj_extruders = {}
         plate_entries = []
         assemble_entries = []
         if "Metadata/model_settings.config" in names:
             try:
                 ms_root = ET.fromstring(z.read("Metadata/model_settings.config"))
-                for meta in ms_root.findall(".//object/metadata[@key='extruder']"):
-                    val = meta.attrib.get("value")
-                    if val and val.isdigit():
-                        active_extruders.add(int(val))
+                for obj_el in ms_root.findall("./object"):
+                    oid = obj_el.attrib.get("id")
+                    exts = set()
+                    for meta in obj_el.findall(".//metadata[@key='extruder']"):
+                        val = meta.attrib.get("value")
+                        if val and val.isdigit():
+                            exts.add(int(val))
+                            active_extruders.add(int(val))
+                    if oid:
+                        obj_extruders[oid] = exts
                 for pl_el in ms_root.findall("./plate"):
                     pl_id_el = pl_el.find("./metadata[@key='plater_id']")
                     pl_name_el = pl_el.find("./metadata[@key='plater_name']")
@@ -587,6 +639,80 @@ def audit_3mf(path, scad_pitches):
             report["slicing_warnings"].append(
                 f"Infill Pattern: `{infill_pattern}` crosses over itself on the same layer, causing nozzle accumulation/collisions. Prefer `gyroid`, `crosshatch`, or `cubic`."
             )
+
+        # TPU infill_combination & gyroid guard
+        is_tpu_project = any("TPU" in str(ft).upper() for ft in fil_type)
+        if is_tpu_project:
+            if infill_combination == "1":
+                report["slicing_warnings"].append(
+                    "TPU Infill Combination Warning: `infill_combination='1'` is enabled on a TPU project — disable it (`'0'`) to avoid volumetric flow spikes in flexible filament."
+                )
+            if infill_pattern != "gyroid":
+                report["slicing_warnings"].append(
+                    f"TPU Infill Pattern Warning: `{infill_pattern}` configured on a TPU project — prefer `gyroid` for uniform 360° compliance."
+                )
+
+        # Dual-nozzle X2D flush_volumes_matrix (2 * N * N) & flush_volumes_vector (2 * N) validation
+        n_fil_slots = len(fil_id) if isinstance(fil_id, list) else 0
+        if n_fil_slots >= 2 and "X2D" in str(cfg.get("printer_model", "")):
+            exp_fm = 2 * n_fil_slots * n_fil_slots
+            exp_fv = 2 * n_fil_slots
+            if not isinstance(flush_matrix, list) or len(flush_matrix) != exp_fm:
+                report["slicing_warnings"].append(
+                    f"X2D Flush Matrix Size Warning: `flush_volumes_matrix` has {len(flush_matrix) if isinstance(flush_matrix, list) else 0} entries, expected `{exp_fm}` (`2 × {n_fil_slots}²`) for dual-nozzle X2D."
+                )
+            if not isinstance(flush_vector, list) or len(flush_vector) != exp_fv:
+                report["slicing_warnings"].append(
+                    f"X2D Flush Vector Size Warning: `flush_volumes_vector` has {len(flush_vector) if isinstance(flush_vector, list) else 0} entries, expected `{exp_fv}` (`2 × {n_fil_slots}`)."
+                )
+
+        # Per-plate multi-color checks: VLH uniformity + No Sparse Layers clearance + live Bambu Studio CLI slice oracle
+        multicolor_plates = []
+        vlh_oid_profiles = {}
+        if "Metadata/layer_heights_profile.txt" in names:
+            for ln in z.read("Metadata/layer_heights_profile.txt").decode("utf-8", errors="replace").splitlines():
+                if "|" in ln:
+                    k_oid, v_prof = ln.split("|", 1)
+                    vlh_oid_profiles[k_oid.replace("object_id=", "").strip()] = v_prof.strip()
+
+        for pl_id, pl_name, inst_oids in plate_entries:
+            pl_exts = set()
+            for oid in inst_oids:
+                pl_exts.update(obj_extruders.get(oid, set()))
+            if len(pl_exts) >= 2:
+                multicolor_plates.append((pl_id, pl_name, inst_oids))
+                if len(inst_oids) >= 2 and vlh_oid_profiles:
+                    profs = {vlh_oid_profiles.get(oid) for oid in inst_oids if oid in vlh_oid_profiles}
+                    if len(profs) >= 2:
+                        report["slicing_warnings"].append(
+                            f"VLH + Prime Tower Warning: Multi-color Plate {pl_id} (`{pl_name}`) has {len(inst_oids)} objects with differing Variable Layer Height profiles — Bambu Studio requires uniform layer heights across objects sharing a prime tower."
+                        )
+
+        bambu_cli = "/Applications/BambuStudio.app/Contents/MacOS/BambuStudio"
+        if multicolor_plates and os.access(bambu_cli, os.X_OK):
+            for pl_id, pl_name, _ in multicolor_plates:
+                with tempfile.TemporaryDirectory(prefix="audit_bambu_slice_") as td:
+                    try:
+                        s_proc = subprocess.run(
+                            [bambu_cli, "--slice", str(pl_id), "--outputdir", td, path],
+                            capture_output=True,
+                            text=True,
+                            timeout=60,
+                        )
+                        s_out = (s_proc.stdout + "\n" + s_proc.stderr).strip()
+                        if s_proc.returncode != 0:
+                            err_lines = [
+                                ln.strip() for ln in s_out.splitlines()
+                                if ln.strip() and "Invalid T command" not in ln
+                            ]
+                            tail_msg = err_lines[-2:] if err_lines else [f"exit code {s_proc.returncode}"]
+                            report["issues"].append(
+                                f"CRITICAL: Bambu Studio CLI `--slice {pl_id}` (`{pl_name}`) failed (exit={s_proc.returncode}): {' | '.join(tail_msg)}"
+                            )
+                    except Exception as exc:
+                        report["slicing_warnings"].append(
+                            f"Bambu Studio CLI slice check skipped on Plate {pl_id}: {exc}"
+                        )
 
         bname_low = os.path.basename(path).lower()
         max_mesh_z = max((m["z_bounds"][2] for m in report["meshes"]), default=0.0)
@@ -737,7 +863,7 @@ def main():
             print(f"  - **Process / Filament Profile**: `{s['print_settings_id']}` | Project Filaments=`{s['filament_settings_id']}` (Types=`{s['filament_type']}`) | Machine Default=`{s['default_filament_profile']}`")
             print(f"  - **Layer Heights**: `layer_height={s['layer_height']}mm`, `initial_layer={s['initial_layer_print_height']}mm`, range=`{s['min_layer_height']}..{s['max_layer_height']}mm`, Variable Layer Files=`{s['variable_layer_profile_files']}` ({s.get('variable_layer_height_details', [])})")
             print(f"  - **Walls & Shells**: `wall_loops={s['wall_loops']}` (`{s['total_wall_thickness_mm']}mm` total per side @ `{s['outer_wall_line_width']}mm` width), Top=`{s['top_shell_layers']}` layers, Bottom=`{s['bottom_shell_layers']}` layers")
-            print(f"  - **Infill**: `{s['sparse_infill_density']}` `{s['sparse_infill_pattern']}`")
+            print(f"  - **Infill & Prime Tower**: `{s['sparse_infill_density']}` `{s['sparse_infill_pattern']}` | `infill_combination={s.get('infill_combination', '0')}` | `wipe_tower_no_sparse_layers={s.get('wipe_tower_no_sparse_layers', '0')}` | `flush_matrix_len={s.get('flush_volumes_matrix_len', 0)}`")
             print(f"  - **Adhesion & Brim**: Bed=`{s['curr_bed_type']}` (plate JSON=`{s['plate_1_bed_type']}`), `brim_type={s['brim_type']}`, `brim_width={s['brim_width']}mm`")
             print(f"  - **Supports & Speeds**: `enable_support={s['enable_support']}` (`{s['support_type']}`), `initial_layer_speed={s['initial_layer_speed']}`, `outer_wall_speed={s['outer_wall_speed']}`")
 
